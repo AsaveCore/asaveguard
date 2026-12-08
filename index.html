@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en" class="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#F8FAFC" />
+    <meta
+      name="description"
+      content="AsaveGuard (QA Tester) — personal web testing & QA automation. Smoke test & chaos stress test any web app."
+    />
+    <link rel="icon" type="image/png" href="/logo-asav.png" />
+    <title>AsaveGuard — QA Tester · AI Vision Engine</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      /* restore theme before first paint — avoids flash of wrong theme.
+         Default is LIGHT; key is qa-theme-v2 so the new default also applies
+         to browsers that still hold a preference saved under the old key.
+         Tolerates both JSON-encoded ("dark") and raw (dark) stored values. */
+      try {
+        var __raw = localStorage.getItem('qa-theme-v2');
+        var __t = null;
+        try { __t = JSON.parse(__raw); } catch (e) { __t = __raw; }
+        if (__t !== 'light' && __t !== 'dark') __t = 'light';
+        document.documentElement.classList.remove('dark', 'light');
+        document.documentElement.classList.add(__t);
+      } catch (e) {}
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
