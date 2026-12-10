@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import logoAsav from '../assets/logo-asav.png';
 import { navigate, loadTheme, applyTheme } from '../lib/router.js';
 import { useI18n, LangToggle } from '../lib/i18n.jsx';
+import MatrixRain from '../components/MatrixRain.jsx';
 import {
   SunIcon,
   MoonIcon,
@@ -162,8 +163,9 @@ export default function Landing() {
 
   return (
     <div className="relative min-h-screen overflow-x-hidden">
-      {/* ambient glows */}
+      {/* ambient glows + falling-code background (monochrome matrix rain) */}
       <div aria-hidden="true" className="pointer-events-none fixed inset-0 -z-10 overflow-hidden">
+        <MatrixRain />
         <div className="absolute -left-40 -top-40 h-[480px] w-[480px] rounded-full bg-sky-400/10 blur-[130px] dark:bg-sky-500/[0.13]" />
         <div className="absolute -right-48 top-1/4 h-[520px] w-[520px] rounded-full bg-amber-400/[0.07] blur-[140px] dark:bg-amber-500/[0.10]" />
         <div className="absolute bottom-0 left-1/3 h-[380px] w-[380px] rounded-full bg-indigo-400/[0.05] blur-[130px] dark:bg-indigo-500/[0.08]" />
