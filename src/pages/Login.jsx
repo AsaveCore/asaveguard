@@ -268,12 +268,6 @@ export default function Login() {
             ✦ {t('login.trial')}
           </button>
 
-          {/* default credential hint — personal local tool */}
-          <div className="mt-4 rounded-xl bg-slate-100/80 px-3.5 py-3 text-[11.5px] leading-relaxed text-slate-500 ring-1 ring-slate-200/80 dark:bg-white/[0.04] dark:text-zinc-400 dark:ring-white/[0.06]">
-            <p className="font-bold text-slate-600 dark:text-zinc-300">{t('login.defaultCreds')}</p>
-            <p className="mt-1 font-mono text-[11.5px]">admin&nbsp;/&nbsp;asaveguard</p>
-            <p className="mt-1.5">{t('login.defaultCredsHint')}</p>
-          </div>
         </div>
 
         {/* back link */}

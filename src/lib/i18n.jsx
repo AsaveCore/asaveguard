@@ -82,8 +82,6 @@ const EN = {
   'login.oauthNotConfigured': 'OAuth is not configured yet — set GOOGLE_CLIENT_ID / GITHUB_CLIENT_ID in .env (see README).',
   'login.oauthError': 'Sign-in with the provider failed — please try again.',
   'login.trial': 'New here? Sign in and try it free — 6 test runs',
-  'login.defaultCreds': 'Default credentials',
-  'login.defaultCredsHint': 'Change them anytime via AUTH_USERNAME / AUTH_PASSWORD in .env.',
   'login.backHome': '← Back to home',
 
   /* trial / paywall / billing */
@@ -403,8 +401,6 @@ const ID = {
   'login.oauthNotConfigured': 'OAuth belum dikonfigurasi — isi GOOGLE_CLIENT_ID / GITHUB_CLIENT_ID di .env (lihat README).',
   'login.oauthError': 'Masuk lewat provider gagal — silakan coba lagi.',
   'login.trial': 'Belum punya akun? Masuk dan coba gratis — 6 kali test',
-  'login.defaultCreds': 'Kredensial bawaan',
-  'login.defaultCredsHint': 'Ubah kapan saja lewat AUTH_USERNAME / AUTH_PASSWORD di .env.',
   'login.backHome': '← Kembali ke halaman utama',
 
   'trial.badge.anon': 'Trial gratis',
