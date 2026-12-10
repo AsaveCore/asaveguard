@@ -267,11 +267,12 @@ async function upsertOauthUser({ email, name }) {
   return { id: u.id, username: u.username, email: u.email, plan: u.plan };
 }
 
-/* guard /api/* — a small whitelist stays open so anonymous visitors can see
-   the trial badge and live state; /api/start itself answers 401 until signed
-   in (the trial is account-bound). Everything else needs a session. Static
-   /screenshots files are open because trial users must see
-   the bug evidence of their runs. */
+/* guard — LOGIN GATE: the app has no anonymous access, no exceptions.
+   Only the sign-in surface itself stays open (provider status for the login
+   page, session probe, password login, logout, OAuth round-trips). The trial
+   is account-bound, so every other endpoint — including state/events/report
+   and the /screenshots bug evidence — answers 401 until signed in. The /app
+   dashboard page itself is also off-limits without a session. */
 const PUBLIC_API = new Set([
   '/api/login',
   '/api/logout',
@@ -280,25 +281,20 @@ const PUBLIC_API = new Set([
   '/api/auth/google/callback',
   '/api/auth/github',
   '/api/auth/github/callback',
-  '/api/trial',
-  '/api/billing/request',
-  /* free-trial product surface (license enforced inside /api/start) */
-  '/api/state',
-  '/api/events',
-  '/api/start',
-  '/api/stop',
-  '/api/report.pdf',
-  '/api/explain-report',
-  '/api/dev-report',
-  '/api/assistant',
-  '/api/mobile/app',
-  '/api/mobile/devices'
+  '/api/trial'
 ]);
 const deny = (res, p) => (p.startsWith('/api/') ? res.status(401).json({ error: 'Not signed in.' }) : res.status(401).send('Not signed in.'));
 app.use((req, res, next) => {
   const p = req.path || req.url.split('?')[0];
-  if (p.startsWith('/screenshots')) return next(); // trial users need bug evidence too
-  if (!p.startsWith('/api/') || PUBLIC_API.has(p)) return next();
+  /* the dashboard page itself — bounce anonymous visitors to /login */
+  if (p === '/app' || p.startsWith('/app/')) {
+    return isValidSession(extractToken(req))
+      .then((sess) => (sess ? next() : res.redirect('/login')))
+      .catch(() => res.redirect('/login')); // fail closed
+  }
+  /* /api/* and /screenshots (bug evidence) both need a session */
+  if (!p.startsWith('/api/') && !p.startsWith('/screenshots')) return next();
+  if (PUBLIC_API.has(p)) return next();
   isValidSession(extractToken(req))
     .then((sess) => {
       if (!sess) return deny(res, p);

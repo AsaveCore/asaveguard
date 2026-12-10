@@ -58,19 +58,29 @@ dibagikan ke publik.
 Tanpa langkah ini tombol "Lanjut dengan Google/GitHub" hanya menampilkan petunjuk
 setup dan login tetap bisa lewat username/password. Untuk mengaktifkannya:
 
+> **PENTING — jangan pernah pakai `localhost` untuk deployment publik.**
+> Redirect URI yang didaftarkan di Google/GitHub dan `redirect_uri` yang dikirim
+> aplikasi **harus persis sama** dan harus domain publik. Kalau aplikasi dikirim
+> ke `http://localhost:3000/...`, setelah memilih akun Google browser pengunjung
+> diarahkan ke komputer mereka sendiri (localhost) dan login gagal. Origin publik
+> dikontrol lewat var `PUBLIC_ORIGIN` di `wrangler.toml` — pastikan bernilai
+> domain yang benar, mis. `https://asaveguard.pundify.tech`.
+
 **a. Buat OAuth client di Google**
 
 1. Buka <https://console.cloud.google.com> → **APIs & Services → Credentials →
    Create credentials → OAuth client ID** (Application type: **Web application**).
-2. Tambahkan **Authorized redirect URI** — ganti dengan domain Worker Anda:
-   `https://asaveguard.<subdomain>.workers.dev/api/auth/google/callback`
+2. Tambahkan **Authorized redirect URI** — ganti dengan domain publik Anda
+   (sama dengan `PUBLIC_ORIGIN`):
+   `https://asaveguard.pundify.tech/api/auth/google/callback`
+   (Untuk testing lokal saja boleh tambahan: `http://localhost:8787/api/auth/google/callback`.)
 3. Catat **Client ID** dan **Client secret**.
 
 **b. Buat OAuth App di GitHub**
 
 1. Buka <https://github.com/settings/developers> → **OAuth Apps → New OAuth App**.
 2. **Authorization callback URL**:
-   `https://asaveguard.<subdomain>.workers.dev/api/auth/github/callback`
+   `https://asaveguard.pundify.tech/api/auth/github/callback`
 3. Catat **Client ID**, lalu tekan **Generate a new client secret**.
 
 **c. Simpan sebagai secrets, lalu deploy ulang**
@@ -83,12 +93,26 @@ npx wrangler secret put GITHUB_CLIENT_SECRET
 npx wrangler deploy
 ```
 
+Pastikan juga di `wrangler.toml`:
+
+```toml
+[vars]
+PUBLIC_ORIGIN = "https://asaveguard.pundify.tech"
+```
+
 Setelah keempat secrets terpasang, tombol Google/GitHub di halaman login langsung
 aktif — `GET /api/trial` kini melaporkan `"providers":{"google":true,"github":true}`.
 Akun OAuth baru otomatis dapat plan `trial` (6 run gratis per akun); email yang
-terdaftar di daftar VIP dipromosikan ke `vip` saat login. Pakai domain custom?
-Ganti semua callback URI di atas dengan domain custom Anda — kedua provider
-mencocokkan redirect URI secara persis.
+terdaftar di daftar VIP dipromosikan ke `vip` saat login. Kalau aplikasi di-deploy
+di belakang domain fronting/proxy (mis. `*.pundify.tech` yang meneruskan request ke
+`*.workers.dev`), Worker membaca origin publik dari `PUBLIC_ORIGIN` terlebih dahulu,
+lalu dari header `x-forwarded-host`/`x-forwarded-proto` — jadi redirect_uri selalu
+domain publik, bukan hostname internal. Kedua provider mencocokkan redirect URI
+secara persis, jadi callback yang didaftarkan harus sama dengan yang dikirim app.
+Berlaku juga untuk redirect non-OAuth: pengunjung anonim yang membuka `/app` lewat
+host mana pun (termasuk `*.workers.dev`) dibalas ke `<PUBLIC_ORIGIN>/login`, dan
+callback OAuth sukses mengarah ke `<PUBLIC_ORIGIN>/app` — semua jalur berakhir di
+`https://asaveguard.pundify.tech`.
 
 ## 6. (Opsional) Domain custom
 
@@ -136,6 +160,44 @@ curl -s -X POST https://asaveguard.<subdomain>.workers.dev/api/login \
 
 Lalu buka URL-nya di browser: landing page → login → dashboard.
 
+## 9. Akun login di Supabase (database) — konsep & cara aktifkan
+
+Konsepnya: **edisi Worker dan edisi Node.js berbagi satu database akun** — tabel
+`public.app_users` di Supabase (skema: `docs/supabase-schema.sql`). Password
+diverifikasi **di dalam database** (bcrypt, fungsi `verify_user_login`), akun
+OAuth dibuat/diperbarui lewat fungsi `upsert_oauth_user`, dan email di tabel
+`vip_emails` otomatis mendapat plan `vip`. Sesi tetap berupa cookie HMAC
+stateless ber-TTL 7 hari — jadi pengguna yang sudah login TIDAK diminta mengisi
+form lagi selama cookie-nya hidup (database menyimpan *siapa Anda*, cookie
+menyimpan *status login di browser itu*).
+
+Langkah aktivasinya:
+
+1. **Skema database** — jalankan di Supabase SQL Editor (sekali):
+   `docs/supabase-schema.sql` → `docs/supabase-migration-v3-worker.sql`
+   (v3 menambah fungsi `upsert_oauth_user` + grant untuk service_role).
+2. **URL project** — sudah terpasang sebagai var di `wrangler.toml`
+   (`SUPABASE_URL`). Kalau ganti project, ubah nilainya di sana.
+3. **Kunci service_role** — ini kunci SERVER, bukan anon key:
+
+   ```bash
+   npx wrangler secret put SUPABASE_SERVICE_KEY
+   # ambil nilainya: Supabase Dashboard → Project Settings → API keys → service_role
+   ```
+
+   **Kenapa bukan anon key?** Anon key adalah kunci *publik* untuk frontend dan
+   `supabase-schema.sql` §12 sengaja mencabut hak `anon` atas fungsi/tabel login
+   (anti brute-force). Worker ini adalah server, jadi wajib memakai
+   `service_role` (di-bypass RLS, tidak pernah bocor ke browser karena hanya
+   hidup sebagai secret di Cloudflare).
+4. `npx wrangler deploy` → login Google/GitHub/username-password kini
+   tersimpan di `app_users`. Tanpa `SUPABASE_SERVICE_KEY`, Worker kembali ke
+   mode fallback (registry KV/memori) sehingga aplikasi tetap jalan.
+
+Verifikasi: `select * from public.upsert_oauth_user('email-anda@gmail.com', 'Nama');`
+harus mengembalikan 1 baris; kalau emailnya terdaftar di `vip_emails`, kolom
+`plan` langsung `vip`.
+
 ---
 
 ## Yang aktif vs yang belum (fase 1)
@@ -151,6 +213,7 @@ Lalu buka URL-nya di browser: landing page → login → dashboard.
 | **Start Test (engine Playwright)** | **Placeholder — pesan jelas muncul di UI** |
 | Screenshot / Live Browser / PDF report | Menunggu engine (fase 2) |
 | OAuth Google/GitHub | **Aktif** — set 4 secrets (`*_CLIENT_ID` / `*_CLIENT_SECRET`) lalu deploy ulang, lihat §5 |
+| **Login gate — tanpa akses anonim** | **Aktif** — semua `/api/*` (kecuali permukaan login: `/api/trial`, `/api/auth/*`, `/api/login`, `/api/logout`) menjawab 401 tanpa sesi, dan `/app` redirect ke `/login`. Tidak ada mode trial anonim. |
 | Native App (.apk via Appium) | Belum (modul Node.js) |
 
 ## Arsitektur singkat

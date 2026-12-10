@@ -17,6 +17,21 @@ not_found_handling = "single-page-application"   # /login & /app serve index.htm
 
 [vars]
 TRIAL_RUNS = "6"
+# Public origin used for OAuth redirect URIs and post-login redirects.
+# MUST match the domain users actually visit — never localhost — otherwise
+# Google/GitHub send the browser back to the wrong host after sign-in.
+# Register <PUBLIC_ORIGIN>/api/auth/google|github/callback in the provider
+# consoles (see DEPLOY-CLOUDFLARE.md §5).
+PUBLIC_ORIGIN = "https://asaveguard.pundify.tech"
+# Supabase account database — login accounts live in public.app_users (the
+# same table the Node.js edition uses). The URL is public, so it goes here;
+# the KEY is a secret (NEVER commit it):
+#   npx wrangler secret put SUPABASE_SERVICE_KEY
+# (service_role key: Supabase Dashboard → Project Settings → API keys.
+#  The anon key is NOT enough — supabase-schema.sql §12 revokes anon access
+#  to the login functions/tables on purpose; the Worker is a server.)
+# Then run docs/supabase-migration-v3-worker.sql in the Supabase SQL editor.
+SUPABASE_URL = "https://crtensjlncqxvpyjhoma.supabase.co"
 
 # ----------------------------------------------------------------
 # OPTIONAL — persistent trial counters (recommended for production)
@@ -49,7 +64,8 @@ TRIAL_RUNS = "6"
 #   npx wrangler secret put GOOGLE_CLIENT_SECRET
 #   npx wrangler secret put GITHUB_CLIENT_ID
 #   npx wrangler secret put GITHUB_CLIENT_SECRET
-# Whitelist these redirect URIs in each provider console (use your domain):
-#   https://<your-worker-domain>/api/auth/google/callback
-#   https://<your-worker-domain>/api/auth/github/callback
+# Whitelist these redirect URIs in each provider console (MUST equal
+# PUBLIC_ORIGIN above — use the public domain, never localhost):
+#   https://asaveguard.pundify.tech/api/auth/google/callback
+#   https://asaveguard.pundify.tech/api/auth/github/callback
 # ----------------------------------------------------------------

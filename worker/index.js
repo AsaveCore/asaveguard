@@ -24,6 +24,11 @@
 /*  use Workers KV when the optional KV binding is configured, and fall */
 /*  back to per-isolate memory otherwise.                               */
 /*                                                                      */
+/*  LOGIN GATE: everything except the sign-in surface (/api/trial,      */
+/*  /api/auth/*, /api/login, /api/logout) and the landing/login pages   */
+/*  requires a valid session — /app and all other endpoints answer 401  */
+/*  or redirect to /login for anonymous visitors. No anonymous access.  */
+/*                                                                      */
 /*  The Playwright test engine itself cannot run inside Workers —       */
 /*  run AsaveGuard via `npm start` on a Node.js server for full tests.  */
 /* ==================================================================== */
@@ -112,6 +117,16 @@ function config(env) {
     /* Without an explicit SESSION_SECRET the token key is derived from the
        admin password — fine for evaluation, but set the secret in prod. */
     SESSION_SECRET: env.SESSION_SECRET || `asvg-${env.AUTH_PASSWORD || 'asaveguard'}-hmac`,
+    /* Public origin (e.g. https://asaveguard.pundify.tech) for OAuth redirect
+       URIs and post-login redirects. Required when the Worker is reached via
+       a custom domain / fronting proxy that rewrites the URL to the
+       workers.dev hostname — without it the OAuth flow points at the wrong
+       host. Set it as a var in wrangler.toml ([vars]). */
+    PUBLIC_ORIGIN: env.PUBLIC_ORIGIN || '',
+    /* Supabase account store (REST/PostgREST) — accounts live in the same
+       app_users table as the Node.js edition. URL is a var; the key is a
+       secret (service_role). Absent → the worker keeps its local fallback. */
+    SUPABASE: supabaseCfg(env),
     TRIAL_RUNS: Math.max(0, parseInt(env.TRIAL_RUNS || '6', 10) || 6),
     VIP: new Set([...VIP_EMAILS_DEFAULT, ...String(env.VIP_EMAILS || '').split(',').map((s) => s.trim()).filter(Boolean)]),
     /* OAuth 2.0 (Google & GitHub) — enable by setting these as Wrangler
@@ -141,6 +156,61 @@ function config(env) {
 }
 
 /* -------------------------------------------------------------------- */
+/*  Supabase account store (REST/PostgREST over HTTPS — no DB driver)   */
+/* -------------------------------------------------------------------- */
+/*  Login accounts live in the same public.app_users table the Node.js
+    edition uses (docs/supabase-schema.sql + docs/supabase-migration-v3).
+    The worker calls database functions (RPC) over HTTPS:
+      verify_user_login(p_username, p_password) — bcrypt checked IN the DB
+      upsert_oauth_user(p_email, p_name)        — create/update + VIP promo
+    Credentials:
+      SUPABASE_URL          project URL — [vars] in wrangler.toml (public)
+      SUPABASE_SERVICE_KEY  service_role secret — npx wrangler secret put …
+    The ANON key is deliberately NOT enough: supabase-schema.sql §12
+    revokes anon access to the login functions/tables (anti brute-force),
+    so the server-side key must be the service_role key. */
+function supabaseCfg(env) {
+  const url = String(env.SUPABASE_URL || '').replace(/\/+$/, '');
+  const key = String(env.SUPABASE_SERVICE_KEY || env.SUPABASE_ANON_KEY || '').trim();
+  if (!url || !key || !/^https?:\/\//.test(url)) return null;
+  return { url, key, viaService: Boolean(env.SUPABASE_SERVICE_KEY) };
+}
+
+async function sbRpc(sb, fn, args) {
+  const res = await fetch(`${sb.url}/rest/v1/rpc/${fn}`, {
+    method: 'POST',
+    headers: {
+      apikey: sb.key,
+      Authorization: `Bearer ${sb.key}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json'
+    },
+    body: JSON.stringify(args || {})
+  });
+  if (!res.ok) {
+    const detail = (await res.text().catch(() => '')).slice(0, 160);
+    const hint =
+      !sb.viaService && (res.status === 401 || res.status === 403)
+        ? ' — anon key rejected by the DB grants; use SUPABASE_SERVICE_KEY (service_role)'
+        : '';
+    throw new Error(`Supabase ${fn} → HTTP ${res.status} ${detail}${hint}`);
+  }
+  return res.json();
+}
+
+/* password login — verification happens inside PostgreSQL (bcrypt) → row | null */
+async function verifyLoginSb(sb, username, password) {
+  const rows = await sbRpc(sb, 'verify_user_login', { p_username: username, p_password: password });
+  return Array.isArray(rows) && rows.length ? rows[0] : null;
+}
+
+/* create-or-update an OAuth account by email (VIP promo inside the DB) → row */
+async function upsertOauthUserSb(sb, email, name) {
+  const rows = await sbRpc(sb, 'upsert_oauth_user', { p_email: email, p_name: name || null });
+  return Array.isArray(rows) && rows.length ? rows[0] : null;
+}
+
+/* -------------------------------------------------------------------- */
 /*  Key-value store: Workers KV when bound, else in-memory (per isolate) */
 /* -------------------------------------------------------------------- */
 
@@ -161,6 +231,19 @@ function store(env) {
 /* -------------------------------------------------------------------- */
 
 const oauthEnabled = (cfg, k) => Boolean(cfg.OAUTH[k].id && cfg.OAUTH[k].secret);
+
+/* Public origin for OAuth redirect URIs — reverse-proxy aware.
+   Priority: PUBLIC_ORIGIN var → x-forwarded-host/proto headers (set by the
+   fronting proxy) → the actual request URL. Never falls back to localhost. */
+function publicOrigin(request, url, cfg) {
+  if (cfg.PUBLIC_ORIGIN) return String(cfg.PUBLIC_ORIGIN).replace(/\/+$/, '');
+  const xfHost = String(request.headers.get('x-forwarded-host') || '').split(',')[0].trim();
+  if (xfHost) {
+    const xfProto = String(request.headers.get('x-forwarded-proto') || 'https').split(',')[0].trim();
+    return `${xfProto}://${xfHost}`;
+  }
+  return url.origin;
+}
 
 /* Registry in KV (persistent) or isolate memory: one stable username per
    email, VIP emails auto-promoted — parity with the Node.js edition. */
@@ -474,6 +557,18 @@ async function handleApi(request, env, cfg, st, path) {
   const method = request.method.toUpperCase();
   const url = new URL(request.url);
 
+  /* ---- LOGIN GATE — the app has no anonymous access, no exceptions ---- */
+  /* Only the sign-in surface itself stays open: provider status for the
+     login page (/api/trial), session probe (/api/auth/check), password
+     login (/api/login), logout and the OAuth round-trips. Everything else
+     answers 401 until a valid session cookie is presented. */
+  const PUBLIC_API = new Set(['/api/trial', '/api/auth/check', '/api/login', '/api/logout']);
+  const isOAuthRoundTrip = path.startsWith('/api/auth/google') || path.startsWith('/api/auth/github');
+  if (!PUBLIC_API.has(path) && !isOAuthRoundTrip) {
+    const gateSession = await getSession(request, cfg);
+    if (!gateSession) return errResp('Sign in required — the app has no anonymous access.', 401);
+  }
+
   /* ---- public licensing surface (anonymous + signed-in) ---- */
   if (path === '/api/trial' && method === 'GET') {
     const t = await trialInfo(request, env, cfg, st);
@@ -496,6 +591,29 @@ async function handleApi(request, env, cfg, st, path) {
     }
     const username = String(body.username || '').trim();
     const password = String(body.password || '');
+
+    /* accounts live in Supabase when configured — the password is verified
+       inside the database (bcrypt). A DB miss falls through to the env
+       account below; a DB failure fails CLOSED (no silent downgrade). */
+    if (cfg.SUPABASE) {
+      try {
+        const dbUser = await verifyLoginSb(cfg.SUPABASE, username, password);
+        if (dbUser && dbUser.username) {
+          const plan = dbUser.plan || 'trial';
+          const token = await createSessionToken(cfg, dbUser.username, plan);
+          log('ok', `Signed in (db): ${dbUser.username} (${plan})`);
+          return json(
+            { ok: true, token, username: dbUser.username, plan },
+            200,
+            { 'Set-Cookie': cookieHeader(SESSION_COOKIE, token, SESSION_TTL) }
+          );
+        }
+      } catch (e) {
+        log('warn', `login db error: ${e && e.message ? e.message : e}`);
+        return errResp('Account database unreachable — try again shortly.', 503);
+      }
+    }
+
     const okUser = username === cfg.AUTH_USERNAME;
     const okPass = password === cfg.AUTH_PASSWORD;
     if (!okUser || !okPass) {
@@ -596,6 +714,7 @@ async function handleApi(request, env, cfg, st, path) {
   if (oauthMatch) {
     const k = oauthMatch[1];
     const prov = cfg.OAUTH[k];
+    const pub = publicOrigin(request, url, cfg);
     const redirect = (dest, cookies) =>
       new Response(null, {
         status: 302,
@@ -603,14 +722,14 @@ async function handleApi(request, env, cfg, st, path) {
       });
     if (!oauthEnabled(cfg, k)) {
       /* client not configured yet → bounce back to /login with the hint */
-      return redirect(`${url.origin}/login?oauth_error=1`, []);
+      return redirect(`${pub}/login?oauth_error=1`, []);
     }
     if (!oauthMatch[2]) {
       /* step 1 — send the browser to the provider's authorize page */
       const state = randomHex(16);
       const q = new URLSearchParams({
         client_id: prov.id,
-        redirect_uri: `${url.origin}/api/auth/${k}/callback`,
+        redirect_uri: `${pub}/api/auth/${k}/callback`,
         scope: prov.scope,
         state,
         response_type: 'code'
@@ -626,7 +745,7 @@ async function handleApi(request, env, cfg, st, path) {
     const code = url.searchParams.get('code') || '';
     const state = url.searchParams.get('state') || '';
     if (!code || cookies[OAUTH_STATE_COOKIE] !== `${k}.${state}`) {
-      return redirect(`${url.origin}/login?oauth_error=1`, [clearState]);
+      return redirect(`${pub}/login?oauth_error=1`, [clearState]);
     }
     try {
       const tokRes = await fetch(prov.tokenUrl, {
@@ -637,7 +756,7 @@ async function handleApi(request, env, cfg, st, path) {
           client_secret: prov.secret,
           code,
           grant_type: 'authorization_code',
-          redirect_uri: `${url.origin}/api/auth/${k}/callback`
+          redirect_uri: `${pub}/api/auth/${k}/callback`
         })
       });
       const tok = await tokRes.json();
@@ -662,13 +781,27 @@ async function handleApi(request, env, cfg, st, path) {
           email = primary.email;
         }
       }
-      const user = await upsertOauthUser(st, cfg, { email, name });
+      /* account registry: Supabase app_users when configured (persistent,
+         VIP promo via apply_vip_by_email inside the DB), else the
+         KV/memory fallback below */
+      let user = null;
+      if (cfg.SUPABASE) {
+        try {
+          user = await upsertOauthUserSb(cfg.SUPABASE, email, name);
+        } catch (e) {
+          log('warn', `oauth db upsert failed: ${e && e.message ? e.message : e}`);
+          return redirect(`${pub}/login?oauth_error=1`, [clearState]);
+        }
+      } else {
+        user = await upsertOauthUser(st, cfg, { email, name });
+      }
+      if (!user || !user.username) throw new Error('account store returned no user');
       const token = await createSessionToken(cfg, user.username, user.plan);
       log('ok', `Signed in via ${k}: ${email} (${user.plan})`);
-      return redirect(`${url.origin}/app`, [cookieHeader(SESSION_COOKIE, token, SESSION_TTL), clearState]);
+      return redirect(`${pub}/app`, [cookieHeader(SESSION_COOKIE, token, SESSION_TTL), clearState]);
     } catch (e) {
       log('warn', `${k} oauth failed: ${e && e.message ? e.message : e}`);
-      return redirect(`${url.origin}/login?oauth_error=1`, [clearState]);
+      return redirect(`${pub}/login?oauth_error=1`, [clearState]);
     }
   }
 
@@ -683,7 +816,8 @@ export default {
   async fetch(request, env, ctx) {
     const cfg = config(env);
     const st = store(env);
-    const { pathname } = new URL(request.url);
+    const u = new URL(request.url);
+    const { pathname } = u;
 
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: { Allow: 'GET, POST, DELETE, OPTIONS' } });
@@ -694,6 +828,18 @@ export default {
         return await handleApi(request, env, cfg, st, pathname);
       } catch (e) {
         return errResp(`API error: ${e && e.message ? e.message : 'unknown'}`, 500);
+      }
+    }
+
+    /* /app is the dashboard itself — off-limits without a session. The SPA
+       has its own auth gate, but the HTML must not even be served to
+       anonymous visitors ("no exceptions"): bounce them to /login on the
+       PUBLIC_ORIGIN domain (asaveguard.pundify.tech), never the request
+       host, so a workers.dev visitor lands on the custom domain too. */
+    if (pathname === '/app' || pathname.startsWith('/app/')) {
+      const session = await getSession(request, cfg);
+      if (!session) {
+        return Response.redirect(publicOrigin(request, u, cfg) + '/login', 302);
       }
     }
 
