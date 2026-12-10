@@ -1695,7 +1695,7 @@ async function handleApi(request, env, cfg, st, path, ctx) {
       user = Array.isArray(rows) && rows[0] ? rows[0] : null;
     } catch (e) {
       log('warn', `claim-quota: account lookup failed: ${e && e.message ? e.message : e}`);
-      return errResp('Account database unreachable — try again shortly.', 503, allow);
+      return errResp(`Account database unreachable — try again shortly. (${String(e && e.message ? e.message : e).slice(0, 140)})`, 503, allow);
     }
     if (!user || !user.id) return errResp('Account not found in the database.', 404, allow);
 
@@ -1775,7 +1775,7 @@ async function handleApi(request, env, cfg, st, path, ctx) {
       return json(
         {
           error: 'Device quota service unavailable — run docs/supabase-migration-v4-device-quota.sql in Supabase.',
-          detail: msg.slice(0, 160),
+          detail: msg.slice(0, 200),
           status: 'unavailable'
         },
         503,

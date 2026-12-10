@@ -10,6 +10,12 @@ compatibility_date = "2025-11-01"
 # @cloudflare/playwright (Browser Rendering engine) requires nodejs_compat
 compatibility_flags = ["nodejs_compat"]
 
+# Workers Observability — persist invocation logs & exceptions so production
+# errors (500/503) are queryable in the dashboard and via `wrangler tail`.
+[observability]
+enabled = true
+head_sampling_rate = 1
+
 # Cloudflare Browser Rendering — the REAL test engine (Phase 2). The Worker
 # drives a headless Chromium on Cloudflare's edge through @cloudflare/playwright:
 # element discovery, chaos clicks, security audit and live CCTV screenshots.

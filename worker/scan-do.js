@@ -68,6 +68,17 @@ const SQLI_PROBE = "' OR '1'='1";
 const enc = new TextEncoder();
 const now = () => Date.now();
 
+/* module-level helper — shared by the browser engine (runScan) and the
+   Lite HTTP engine (runLiteScan) */
+const moduleShortUrl = (u) => {
+  try {
+    const p = new URL(u);
+    return p.host + (p.pathname === '/' ? '' : p.pathname);
+  } catch {
+    return (u || '').slice(0, 48);
+  }
+};
+
 function toBase64(u8) {
   let s = '';
   const CH = 0x8000;
@@ -475,14 +486,7 @@ export async function runScan(env, h, opts) {
     }
   };
 
-  const shortUrl = (u) => {
-    try {
-      const p = new URL(u);
-      return p.host + (p.pathname === '/' ? '' : p.pathname);
-    } catch {
-      return (u || '').slice(0, 48);
-    }
-  };
+  const shortUrl = (u) => moduleShortUrl(u);
 
   const firstMatch = (re, body) => {
     const m = re.exec(body);
@@ -494,7 +498,22 @@ export async function runScan(env, h, opts) {
   h.log('info', `Launching ${vp.label} headless Chromium (Browser Rendering)…`);
   pushActivity('launch', 'Preparing the browser…');
 
-  browser = await withTimeout(launch(env.BROWSER), 15000, 'browser launch');
+  /* Browser Rendering requires the Workers Paid plan — on Free the binding
+     exists but launch() fails at runtime. Instead of failing the run with
+     SCAN_FAILED/500, degrade to the Lite HTTP engine so every Start Test
+     still produces a real report. */
+  try {
+    browser = await withTimeout(launch(env.BROWSER), 15000, 'browser launch');
+  } catch (e) {
+    const why = e && e.message ? e.message : String(e);
+    h.log('warn', `Browser Rendering launch failed (${why})`);
+    h.log('warn', 'Switching to the Lite HTTP engine — scan continues without a real browser.');
+    pushActivity('launch', 'Browser engine unavailable — Lite HTTP scan…');
+    try {
+      if (browser) await browser.close().catch(() => {});
+    } catch { /* ignore */ }
+    return await runLiteScan(env, h, opts, `Browser launch failed: ${why.slice(0, 200)}`);
+  }
   context = await browser.newContext({
     viewport: { width: vp.width, height: vp.height },
     deviceScaleFactor: 1
@@ -570,6 +589,335 @@ export async function runScan(env, h, opts) {
     aborted
   };
   return report;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Lite HTTP engine — graceful fallback without a real browser         */
+/* ------------------------------------------------------------------ */
+
+/*  Browser Rendering (@cloudflare/playwright) needs the Workers Paid plan.
+    On the Free plan launch() always fails, so instead of failing every run
+    with SCAN_FAILED (HTTP 500) the DO now degrades to this engine:
+
+      • HTTP-level page checks: status, TLS, redirects, response time
+      • Security headers: CSP · X-Frame-Options · HSTS · X-Content-Type-
+        Options · Referrer-Policy + Set-Cookie flags (HttpOnly/Secure)
+      • HTML checks: <title>, meta viewport, <html lang>, secret-leak scan
+      • Sensitive-file probes (signature-matched, SPA-safe): .env, .git,
+        phpinfo, server-status, .aws/credentials, backup.sql …
+      • URL-parameter SQLi probes (only when active probes + consent)
+      • Small same-origin crawl (GET) for multi-page status checks
+
+    No screenshots / element discovery / chaos clicks — those need Chromium.
+    The report keeps the same shape (engine: 'lite-http') so every panel
+    keeps working and the AI summary still gets real findings.             */
+
+const LITE_FILE_PROBES = [
+  { path: '/.env', sev: 'critical', sig: (b) => /^[A-Za-z0-9_]+\s*=/m.test(b) && /KEY|SECRET|TOKEN|PASSWORD/i.test(b) },
+  { path: '/.git/config', sev: 'critical', sig: (b) => /\[core\]|\[remote/i.test(b) },
+  { path: '/.git/HEAD', sev: 'critical', sig: (b) => /ref:\s*refs\//.test(b) },
+  { path: '/.DS_Store', sev: 'warning', sig: (b, ct) => /octet-stream/i.test(ct) || /Bud1/.test(b.slice(0, 32)) },
+  { path: '/phpinfo.php', sev: 'critical', sig: (b) => /phpinfo\(\)|PHP Version \d/i.test(b) },
+  { path: '/server-status', sev: 'warning', sig: (b) => /Apache Server Status|Server uptime/i.test(b) },
+  { path: '/.aws/credentials', sev: 'critical', sig: (b) => /\[default\]|aws_access_key_id/i.test(b) },
+  { path: '/backup.sql', sev: 'critical', sig: (b) => /INSERT INTO|CREATE TABLE/i.test(b) },
+  { path: '/wp-config.php.bak', sev: 'critical', sig: (b) => /DB_NAME|DB_PASSWORD/i.test(b) },
+  { path: '/composer.lock', sev: 'warning', sig: (b) => /"packages"\s*:/i.test(b) }
+];
+
+const LITE_SQL_SIGS =
+  /(SQLSTATE\[|ORA-\d{5}|PG::|psql:|You have an error in your SQL syntax|Warning: mysql_|MySQLSyntaxErrorException|Unclosed quotation mark|quoted string not properly terminated|SQLite3::query)/i;
+
+const LITE_SECRET_RE =
+  /(sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN (?:RSA |EC )?PRIVATE KEY-----)/;
+
+export async function runLiteScan(env, h, opts, reason) {
+  const { target, mode, probesOn, consentOn } = opts;
+  const startedAt = now();
+  const deadline = startedAt + SCAN_BUDGET_MS;
+  const outOfBudget = () => h.shouldStop() || now() > deadline;
+
+  const stats = { pages: 0, pass: 0, warn: 0, error: 0, clicks: 0 };
+  const issues = [];
+  const failedPages = new Set();
+  let seq = 0;
+
+  const pushStats = () => {
+    stats.pass = Math.max(0, stats.pages - failedPages.size);
+    h.stats({ ...stats });
+  };
+
+  const pushIssue = (severity, type, title, detail, url) => {
+    seq += 1;
+    const issue = {
+      id: seq,
+      severity,
+      type,
+      title,
+      detail: detail || '',
+      url: url || target,
+      viewport: 'Lite HTTP',
+      mode,
+      ts: now(),
+      screenshot: null,
+      screenshotData: null,
+      consoleTail: [],
+      fixPrompt: '',
+      engine: 'lite-http'
+    };
+    issues.push(issue);
+    if (severity === 'critical') stats.error += 1;
+    else stats.warn += 1;
+    failedPages.add(url || target);
+    h.issue(issue);
+    pushStats();
+    h.log(severity === 'critical' ? 'error' : 'warn', `${severity === 'critical' ? '✗ [CRITICAL]' : '⚠ [WARNING]'} ${title}`);
+    return issue;
+  };
+
+  const liteFetch = async (url, { timeoutMs = 10000, method = 'GET' } = {}) => {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    const t0 = now();
+    try {
+      const resp = await fetch(url, {
+        method,
+        redirect: 'follow',
+        signal: ac.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; AsaveGuard-QA-Tester/1.0; Lite engine)',
+          Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8'
+        },
+        cf: { cacheTtl: 0 }
+      });
+      return { resp, elapsedMs: now() - t0 };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  h.status({ status: 'running', startedAt, target, mode });
+  h.log('warn', `LITE ENGINE: ${reason}`);
+  h.log(
+    'info',
+    'Lite HTTP scan runs without a real browser (Browser Rendering needs the Workers Paid plan): headers, TLS, sensitive files, leaks & SQLi URL probes still work; CCTV, element discovery & chaos clicks need the full engine.'
+  );
+  h.activity({ step: 'launch', label: 'Lite HTTP scan — fetching the target…', url: target, progress: 5, ts: now() });
+
+  /* ---- 1. main document ---- */
+  let resp, elapsedMs, body = '', ct = '';
+  try {
+    ({ resp, elapsedMs } = await liteFetch(target, { timeoutMs: 20000 }));
+    ct = String(resp.headers.get('content-type') || '');
+    if (/text|json|xml/i.test(ct)) body = (await resp.text().catch(() => '')).slice(0, 400_000);
+    stats.pages += 1;
+    pushStats();
+  } catch (e) {
+    stats.pages += 1;
+    pushIssue(
+      'critical',
+      'unreachable',
+      'Target unreachable — the main page did not answer',
+      `${target}\n\n${e && e.message ? e.message : String(e)}`,
+      target
+    );
+    pushStats();
+    const durationSec = Math.max(1, Math.round((now() - startedAt) / 1000));
+    h.activity({ step: 'done', label: 'Lite scan finished (target unreachable)', url: target, progress: 100, ts: now() });
+    return {
+      target,
+      mode,
+      viewport: 'Lite HTTP',
+      stats: { ...stats, pass: 0 },
+      issues,
+      durationSec,
+      aborted: h.shouldStop(),
+      engine: 'lite-http',
+      liteReason: reason
+    };
+  }
+
+  const finalUrl = resp.url || target;
+  const status = resp.status;
+  const headers = Object.fromEntries([...(resp.headers || [])]);
+  const hdrGet = (n) => headers[n.toLowerCase()] ?? headers[n] ?? null;
+  const https = String(finalUrl).startsWith('https:');
+  h.log('ok', `Main page: HTTP ${status} — ${Math.round(elapsedMs)} ms — ${(ct.split(';')[0] || 'unknown type')}`);
+  h.activity({ step: 'scanning', label: 'Auditing response, headers & HTML…', url: finalUrl, progress: 30, ts: now() });
+
+  if (status >= 500) {
+    pushIssue('critical', 'network-5xx', `Server error ${status} on main document`, `${finalUrl} answered HTTP ${status}.`, finalUrl);
+  } else if (status >= 400) {
+    pushIssue('warning', 'network-4xx', `HTTP ${status} on main document`, `${finalUrl} answered HTTP ${status} — check routing/auth.`, finalUrl);
+  }
+  if (!https) {
+    pushIssue('critical', 'sec-transport', 'No TLS — page served over plain HTTP', `${finalUrl} is not encrypted; credentials and session cookies travel in cleartext.`, finalUrl);
+  }
+  if (https && !hdrGet('strict-transport-security')) {
+    pushIssue('warning', 'sec-header', 'HSTS header not set', 'Strict-Transport-Security tells browsers to never talk to this host over HTTP. Add `Strict-Transport-Security: max-age=63072000; includeSubDomains; preload` at the edge.', finalUrl);
+  }
+  if (!hdrGet('content-security-policy')) {
+    pushIssue('warning', 'sec-header', 'Content-Security-Policy (CSP) not set', 'Without CSP the browser will happily run any injected script. Add a policy, e.g. `Content-Security-Policy: default-src \'self\'; script-src \'self\'`.', finalUrl);
+  }
+  if (!hdrGet('x-frame-options') && !String(hdrGet('content-security-policy') || '').toLowerCase().includes('frame-ancestors')) {
+    pushIssue('warning', 'sec-header', 'Clickjacking protection not set (X-Frame-Options)', 'The page can be embedded in an attacker iframe. Add `X-Frame-Options: DENY` or `Content-Security-Policy: frame-ancestors \'self\'`.', finalUrl);
+  }
+  if (!hdrGet('x-content-type-options')) {
+    pushIssue('warning', 'sec-header', 'X-Content-Type-Options not set', 'Without `nosniff` browsers may MIME-sniff responses into executable content. Add `X-Content-Type-Options: nosniff`.', finalUrl);
+  }
+  if (!hdrGet('referrer-policy')) {
+    pushIssue('warning', 'sec-header', 'Referrer-Policy not set', 'Full referrer URLs can leak paths & query strings to third parties. Add `Referrer-Policy: strict-origin-when-cross-origin`.', finalUrl);
+  }
+
+  /* cookie flags (Set-Cookie at HTTP level) */
+  const setCookies = [];
+  try {
+    headers['set-cookie'] && setCookies.push(...String(headers['set-cookie']).split(/,(?=[^;]+?=)/));
+  } catch { /* ignore */ }
+  for (const sc of setCookies.slice(0, 6)) {
+    const name = (sc.split('=')[0] || '').trim();
+    if (!name) continue;
+    if (!/secure/i.test(sc)) {
+      pushIssue('critical', 'sec-cookie', `Cookie "${name}" lacks the Secure flag`, 'The cookie can travel over plain HTTP. Add `Secure` when setting it.', finalUrl);
+    }
+    if (!/httponly/i.test(sc)) {
+      pushIssue('warning', 'sec-cookie', `Cookie "${name}" lacks HttpOnly`, 'Without HttpOnly the cookie is readable by injected JavaScript. Add `HttpOnly` when setting it.', finalUrl);
+    }
+  }
+
+  /* HTML-level checks */
+  if (body) {
+    const titleMatch = /<title[^>]*>([^<]{0,300})<\/title>/i.exec(body);
+    if (!titleMatch || !titleMatch[1].trim()) {
+      pushIssue('warning', 'html-title', 'Page <title> is missing or empty', 'Every page should describe itself — needed for tabs, bookmarks, SEO and QA clarity.', finalUrl);
+    } else {
+      h.log('info', `Title: ${titleMatch[1].trim().slice(0, 80)}`);
+    }
+    if (!/<meta[^>]+name=["']viewport["']/i.test(body)) {
+      pushIssue('warning', 'html-viewport', 'Meta viewport not set', 'Without `meta viewport` the page renders at desktop width on phones. Add `<meta name="viewport" content="width=device-width, initial-scale=1">`.', finalUrl);
+    }
+    if (!/<html[^>]*\slang\s*=/i.test(body)) {
+      pushIssue('warning', 'html-lang', '<html> has no lang attribute', 'Screen readers and translation tools rely on `<html lang="…">`.', finalUrl);
+    }
+    const leak = LITE_SECRET_RE.exec(body);
+    if (leak) {
+      pushIssue('critical', 'leak', 'Possible secret leaked in the HTML source', `Found a credential-looking string (${String(leak[0]).slice(0, 12)}…) in the page source. Remove secrets from public HTML/bundles immediately.`, finalUrl);
+    }
+  }
+
+  /* ---- 2. sensitive-file probes (signature-matched, SPA-safe) ---- */
+  h.activity({ step: 'security', label: 'Probing sensitive files (.env, .git, …)…', url: finalUrl, progress: 55, ts: now() });
+  const base = new URL(finalUrl);
+  await Promise.all(
+    LITE_FILE_PROBES.map(async (p) => {
+      if (outOfBudget()) return;
+      try {
+        const url = base.origin + p.path;
+        const { resp: r2 } = await liteFetch(url, { timeoutMs: 8000 });
+        if (r2.status !== 200) return;
+        const ct2 = String(r2.headers.get('content-type') || '');
+        /* read a text preview regardless of content-type — binary signatures
+           (.DS_Store magic, octet-stream) must be evaluable too */
+        const b2 = (await r2.text().catch(() => '')).slice(0, 20_000);
+        if (b2 && p.sig(b2, ct2)) {
+          pushIssue(p.sev, 'exposed-file', `Sensitive file exposed: ${p.path}`, `${url} is publicly readable (${(ct2.split(';')[0] || 'file')}). Restrict access — it can leak credentials or source details.`, url);
+        }
+      } catch { /* unreachable probe — ignore */ }
+    })
+  );
+
+  /* ---- 3. URL-parameter SQLi probes (active — consent only) ---- */
+  if (probesOn && consentOn && body && !outOfBudget()) {
+    h.activity({ step: 'probes', label: 'Active URL-parameter SQLi probes (consent given)…', url: finalUrl, progress: 70, ts: now() });
+    const qUrls = [];
+    try {
+      const re = /(?:href|src)=["']([^"']*\?[^"']+)["']/gi;
+      let m;
+      while ((m = re.exec(body)) && qUrls.length < 3) {
+        try {
+          const u = new URL(m[1], base);
+          if (u.origin !== base.origin) continue;
+          if (!/^(https?:)/.test(u.protocol)) continue;
+          qUrls.push(u.toString());
+        } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+    for (const u of qUrls) {
+      if (outOfBudget()) break;
+      try {
+        const probe = new URL(u);
+        const k = [...probe.searchParams.keys()][0];
+        if (!k) continue;
+        probe.searchParams.set(k, `${probe.searchParams.get(k)}'`);
+        const { resp: r2 } = await liteFetch(probe.toString(), { timeoutMs: 8000 });
+        const b2 = (await r2.text().catch(() => '')).slice(0, 100_000);
+        const hit = LITE_SQL_SIGS.exec(b2);
+        const baseHit = LITE_SQL_SIGS.exec(body);
+        if (hit && !baseHit) {
+          pushIssue('critical', 'sqli-url', `Possible SQL injection via "${k}" parameter`, `${probe.toString()} answered HTTP ${r2.status} with a database error fingerprint: ${firstSqlSig(hit)}. Keep parameterized queries and validate input.`, probe.toString());
+        }
+      } catch { /* ignore */ }
+    }
+  } else if (probesOn && !consentOn) {
+    h.log('warn', 'Active probes requested but ownership consent is missing — probes skipped.');
+  } else if (mode === 'chaos') {
+    h.log('warn', 'Chaos clicks need the full browser engine (Workers Paid) — chaos coverage skipped in Lite mode.');
+  }
+
+  /* ---- 4. small same-origin crawl (GET) ---- */
+  if (!outOfBudget() && body) {
+    h.activity({ step: 'scanning', label: 'Crawling internal pages (GET)…', url: finalUrl, progress: 85, ts: now() });
+    const seen = new Set([base.pathname]);
+    const queue = [];
+    try {
+      const re = /href=["']([^"'#]+)["']/gi;
+      let m;
+      while ((m = re.exec(body)) && queue.length < 8) {
+        try {
+          const u = new URL(m[1], base);
+          if (u.origin !== base.origin || seen.has(u.pathname)) continue;
+          if (/^mailto:|^tel:/i.test(m[1])) continue;
+          seen.add(u.pathname);
+          queue.push(u.toString());
+        } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+    for (const u of queue.slice(0, 2)) {
+      if (outOfBudget()) break;
+      try {
+        const { resp: r2 } = await liteFetch(u, { timeoutMs: 10000 });
+        stats.pages += 1;
+        pushStats();
+        h.log('ok', `Crawl: ${moduleShortUrl(u)} → HTTP ${r2.status}`);
+        if (r2.status >= 500) {
+          pushIssue('critical', 'network-5xx', `HTTP ${r2.status} on ${moduleShortUrl(u)}`, `${u} answered HTTP ${r2.status}.`, u);
+        }
+      } catch (e) {
+        stats.pages += 1;
+        pushIssue('critical', 'unreachable', `Internal page unreachable — ${moduleShortUrl(u)}`, `${u}\n\n${e && e.message ? e.message : String(e)}`, u);
+      }
+    }
+  }
+
+  pushStats();
+  h.activity({ step: 'done', label: 'Lite HTTP scan finished', url: finalUrl, progress: 100, ts: now() });
+  const durationSec = Math.max(1, Math.round((now() - startedAt) / 1000));
+  return {
+    target,
+    mode,
+    viewport: 'Lite HTTP',
+    stats: { ...stats, pass: Math.max(0, stats.pages - failedPages.size) },
+    issues: issues.map((i) => ({ ...i, screenshotData: null })),
+    durationSec,
+    aborted: h.shouldStop(),
+    engine: 'lite-http',
+    liteReason: reason
+  };
+}
+
+/* first SQL signature (mirrors the browser engine's firstMatch helper) */
+function firstSqlSig(m) {
+  return m ? m[0] : 'database error pattern';
 }
 
 /* ------------------------------------------------------------------ */
@@ -775,20 +1123,21 @@ export class ScanCoordinator {
       this.broadcast('stats', this.st.stats);
 
       if (!this.env.BROWSER) {
-        const msg =
-          'Browser Rendering binding (BROWSER) is not available on this Worker. Enable Cloudflare Browser Rendering (Workers Paid plan) or run the Node.js edition (`npm start`) for full test runs.';
-        this.log('error', msg);
-        this.st.status = 'error';
-        this.st.finishedAt = now();
-        this.broadcast('status', { status: 'error', finishedAt: this.st.finishedAt, summary: null });
-        return Response.json({ error: msg, code: 'NO_BROWSER_BINDING' }, { status: 503 });
+        /* No BROWSER binding (or local dev): skip straight to the Lite HTTP
+           engine instead of failing the run — Browser Rendering requires the
+           Workers Paid plan, the Lite engine keeps every Start Test working. */
+        this.log(
+          'warn',
+          'Browser Rendering binding (BROWSER) is not available — running the Lite HTTP engine. Enable the Workers Paid plan for the full browser engine (CCTV, element discovery, chaos clicks).'
+        );
       }
 
       const h = this.handlers();
+      const scanOpts = { target, mode, viewportMode, credentials: body.credentials || null, probesOn, consentOn };
       let report;
       try {
         report = await withTimeout(
-          runScan(this.env, h, { target, mode, viewportMode, credentials: body.credentials || null, probesOn, consentOn }),
+          this.env.BROWSER ? runScan(this.env, h, scanOpts) : runLiteScan(this.env, h, scanOpts, 'Browser Rendering binding (BROWSER) is not configured on this Worker.'),
           SCAN_HARD_MS,
           'scan'
         );
@@ -813,7 +1162,12 @@ export class ScanCoordinator {
       };
       this.broadcast('stats', this.st.stats);
       this.broadcast('status', { status: this.st.status, finishedAt: this.st.finishedAt, summary });
-      this.log(report.aborted ? 'warn' : 'ok', report.aborted ? 'Run stopped by user.' : `Run finished in ${report.durationSec}s — ${report.stats.pages} page(s), ${report.stats.error} critical, ${report.stats.warn} warning.`);
+      this.log(
+        report.aborted ? 'warn' : 'ok',
+        report.aborted
+          ? 'Run stopped by user.'
+          : `Run finished in ${report.durationSec}s — engine: ${report.engine === 'lite-http' ? 'Lite HTTP (no browser)' : 'Browser Rendering'} — ${report.stats.pages} page(s), ${report.stats.error} critical, ${report.stats.warn} warning.`
+      );
       return Response.json({ ok: true, target, mode, report });
     }
 
