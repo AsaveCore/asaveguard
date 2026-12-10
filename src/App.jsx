@@ -10,7 +10,9 @@ import Lightbox from './components/Lightbox.jsx';
 import AssistantChat from './components/AssistantChat.jsx';
 import PaywallModal from './components/PaywallModal.jsx';
 import UpgradeModal from './components/UpgradeModal.jsx';
+import SecurityShieldModal from './components/SecurityShieldModal.jsx';
 import { fmtElapsed, normalizeUrlInput, isProtectedTarget } from './lib/util.js';
+import { findForbiddenTarget } from './lib/blocked-targets.js';
 import { useI18n } from './lib/i18n.jsx';
 import { navigate } from './lib/router.js';
 import { claimFreeQuota } from './lib/device.js';
@@ -45,6 +47,8 @@ export default function App() {
   /* device fingerprinting: warning when the free quota was denied because
      this device already claimed it with a different account */
   const [deviceDenied, setDeviceDenied] = useState(false);
+  /* Security Compliance Shield: forbidden-target alert (blacklist hit) */
+  const [shield, setShield] = useState(null); // { target, type, match } | null
 
   const refreshLicense = useCallback(async () => {
     try {
@@ -145,7 +149,20 @@ export default function App() {
   const [nativeCfg, setNativeCfg] = useState(() => loadLS('qa-native', { appPath: null, appFile: null, appId: '', deviceUdid: '', platform: 'android' }));
   const [chaosExtras, setChaosExtras] = useState(() => loadLS('qa-chaos-extras', { canaryCycle: true, faults: 'off', offline: false }));
   /* ---- security scan options (Security mode) ---- */
-  const [secOpts, setSecOpts] = useState(() => loadLS('qa-sec-opts', { enabled: true, activeProbes: true, fileProbe: true, urlProbe: true }));
+  const [secOpts, setSecOpts] = useState(() => {
+    const saved = loadLS('qa-sec-opts', {}) || {};
+    /* Active probes ALWAYS start OFF (passive-first compliance rule) —
+       a leftover "on" from an earlier session is intentionally not restored. */
+    return {
+      enabled: saved.enabled !== false,
+      activeProbes: false,
+      probeConsent: false,
+      fileProbe: saved.fileProbe !== false,
+      urlProbe: saved.urlProbe !== false
+    };
+  });
+  /* Active probes ON but ownership consent missing → Start Test disabled */
+  const probesNeedConsent = Boolean(secOpts.activeProbes && !secOpts.probeConsent);
 
   useEffect(() => localStorage.setItem('qa-url', JSON.stringify(url)), [url]);
   useEffect(() => localStorage.setItem('qa-mode', JSON.stringify(mode)), [mode]);
@@ -290,6 +307,24 @@ export default function App() {
       setError(t('bar.errProtectedTarget'));
       return;
     }
+    /* ---- Security Compliance Shield: instant frontend pre-check ----
+       The Worker enforces the same list again (authoritative 403); the
+       request is never sent and no quota is consumed either way. */
+    if (!isNative && normalized) {
+      const banned = findForbiddenTarget(normalized, {
+        allowLocal: !(license && license.engine === 'workers-phase1')
+      });
+      if (banned) {
+        setShield({ target: normalized, type: banned.type, match: banned.match });
+        setError(null);
+        return;
+      }
+    }
+    /* ---- active probes need the ownership consent (also enforced server-side) ---- */
+    if (secOpts.activeProbes && !secOpts.probeConsent) {
+      setError(t('bar.errProbeConsent'));
+      return;
+    }
     const targetLabel = isNative ? `app://${nativeCfg.appId || nativeCfg.appFile}` : normalized;
     setError(null);
     setLogs([]);
@@ -321,6 +356,9 @@ export default function App() {
           targetType: isNative ? 'native' : 'web',
           chaosExtras,
           securityScan: { ...secOpts, enabled: mode === 'security' || secOpts.enabled },
+          /* ---- compliance flags (audit + 403 consent rule on the Worker) ---- */
+          active_probes_enabled: Boolean(secOpts.activeProbes),
+          ownership_consent_accepted: Boolean(secOpts.probeConsent),
           browserProxy: loadLS('qa-browser-proxy', '') || null,
           native: isNative
             ? {
@@ -346,6 +384,21 @@ export default function App() {
           return;
         }
         const data = await res.json().catch(() => ({}));
+        if (data.code === 'FORBIDDEN_TARGET') {
+          /* Security Compliance Shield — the Worker refused the target */
+          setShield({
+            target: normalized || data.match || '',
+            type: data.reason || 'forbidden',
+            match: data.match || ''
+          });
+          setStatus('idle');
+          return;
+        }
+        if (data.code === 'OWNERSHIP_CONSENT_REQUIRED') {
+          setError(t('bar.errProbeConsent'));
+          setStatus('idle');
+          return;
+        }
         setError(
           data.warning === 'PROTECTED_TARGET'
             ? t('bar.errProtectedTarget')
@@ -455,6 +508,7 @@ export default function App() {
         setChaosExtras={setChaosExtras}
         secOpts={secOpts}
         setSecOpts={setSecOpts}
+        probesNeedConsent={probesNeedConsent}
         /* ---- licensing / trial UI ---- */
         me={me}
         license={license}
@@ -498,6 +552,7 @@ export default function App() {
 
         <footer className="mt-7 hidden text-center text-[11px] text-slate-400 md:block dark:text-zinc-600">
           {t('app.footer')}
+          <span className="mt-1 block text-[10px] leading-snug">{t('app.footerPolicy')}</span>
         </footer>
       </main>
 
@@ -516,6 +571,7 @@ export default function App() {
         }}
       />
       <UpgradeModal open={upgradeOpen} onClose={() => setUpgradeOpen(false)} />
+      <SecurityShieldModal shield={shield} onClose={() => setShield(null)} />
 
       {/* ================= Floating AI Assistant (app info & usage guide) ================= */}
       <AssistantChat />

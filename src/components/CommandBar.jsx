@@ -148,6 +148,7 @@ function UrlField({ url, setUrl, history, removeFromHistory, className, running,
           URL
         </span>
         <input
+          id="target-url-input"
           className="min-w-0 flex-1 bg-transparent py-2 pr-3.5 font-mono text-[12.5px] text-slate-900 outline-none placeholder:text-slate-400 dark:text-zinc-100 dark:placeholder:text-zinc-600"
           placeholder={t('bar.urlPlaceholder')}
           value={url}
@@ -818,11 +819,24 @@ function ChaosExtrasPanel({ chaosExtras, setChaosExtras, running, open, setOpen 
 
 /* ---------- security scan panel (Security mode) ---------- */
 
-function SecurityPanel({ secOpts, setSecOpts, running, open, setOpen }) {
+function SecurityPanel({ secOpts, setSecOpts, running, open, setOpen, license, onOpenUpgrade }) {
   const ref = useRef(null);
   const { t } = useI18n();
   usePopoverClose(ref, open, setOpen);
   const anyOff = !secOpts.activeProbes || !secOpts.fileProbe || !secOpts.urlProbe;
+  /* Trial exhausted & not upgraded → the toggle routes to the Upgrade modal
+     instead of enabling active probes (compliance spec). */
+  const trialExhausted =
+    license && !license.unlimited && license.remaining != null && license.remaining <= 0;
+  const handleProbesToggle = (v) => {
+    if (v && trialExhausted) {
+      setOpen(false);
+      if (onOpenUpgrade) onOpenUpgrade();
+      return;
+    }
+    /* turning OFF always clears the consent — ON requires a fresh tick */
+    setSecOpts((c) => ({ ...c, activeProbes: v, probeConsent: v ? Boolean(c.probeConsent) : false }));
+  };
   return (
     <div className="relative shrink-0" ref={ref}>
       <button
@@ -885,22 +899,53 @@ function SecurityPanel({ secOpts, setSecOpts, running, open, setOpen }) {
               </ul>
             </div>
 
-            {/* active probes toggle */}
-            <div className="flex items-start gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 dark:border-white/10 dark:bg-white/[0.03]">
-              <div className="min-w-0 flex-1">
-                <p className="text-[12px] font-semibold leading-tight text-zinc-700 dark:text-zinc-200">
-                  {t('bar.activeProbes')}
-                </p>
-                <p className="mt-0.5 text-[10.5px] leading-snug text-slate-500 dark:text-zinc-500">
-                  {t('bar.activeProbesDesc')}
-                </p>
+            {/* active probes toggle — PRO · Owner Only (compliance-gated) */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 dark:border-white/10 dark:bg-white/[0.03]">
+              <div className="flex items-start gap-3">
+                <div className="min-w-0 flex-1">
+                  <p className="flex flex-wrap items-center gap-1.5 text-[12px] font-semibold leading-tight text-zinc-700 dark:text-zinc-200">
+                    {t('bar.activeProbes')}
+                    <span className="rounded-full bg-gradient-to-r from-amber-400 to-yellow-500 px-1.5 py-[1px] text-[8.5px] font-extrabold uppercase tracking-wider text-amber-950 shadow-sm">
+                      PRO
+                    </span>
+                    <span className="rounded-full bg-orange-500/15 px-1.5 py-[1px] text-[8.5px] font-extrabold uppercase tracking-wider text-orange-600 ring-1 ring-orange-500/40 dark:text-orange-300">
+                      {t('bar.probeOwner')}
+                    </span>
+                  </p>
+                  <p className="mt-0.5 text-[10.5px] leading-snug text-slate-500 dark:text-zinc-500">
+                    {t('bar.activeProbesDesc')}
+                  </p>
+                </div>
+                <MiniSwitch
+                  checked={secOpts.activeProbes}
+                  onChange={handleProbesToggle}
+                  disabled={running}
+                  label={t('bar.activeProbes')}
+                />
               </div>
-              <MiniSwitch
-                checked={secOpts.activeProbes}
-                onChange={(v) => setSecOpts((c) => ({ ...c, activeProbes: v }))}
-                disabled={running}
-                label={t('bar.activeProbes')}
-              />
+              {secOpts.activeProbes && (
+                <div className="mt-2 space-y-1.5 border-t border-slate-200/70 pt-2 dark:border-white/[0.06]">
+                  <label className="flex cursor-pointer items-start gap-2">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(secOpts.probeConsent)}
+                      onChange={(e) => setSecOpts((c) => ({ ...c, probeConsent: e.target.checked }))}
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-rose-500"
+                    />
+                    <span className="text-[10.5px] font-semibold leading-snug text-zinc-700 dark:text-zinc-200">
+                      {t('bar.probeConsent')}
+                    </span>
+                  </label>
+                  <p className="text-[9.5px] leading-snug text-slate-400 dark:text-zinc-500">
+                    {t('bar.probeConsentNotice')}
+                  </p>
+                  {!secOpts.probeConsent && (
+                    <p className="rounded-lg bg-amber-500/10 px-2 py-1.5 text-[10px] font-semibold leading-snug text-amber-700 ring-1 ring-amber-500/30 dark:text-amber-300">
+                      {t('bar.probeConsentWarn')}
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* URL SQLi toggle */}
@@ -963,7 +1008,7 @@ function ThemeToggle({ theme, onToggleTheme }) {
 
 /* ---------- CTA ---------- */
 
-function Cta({ running, elapsed, canStart, onStart, onStop, className }) {
+function Cta({ running, elapsed, canStart, onStart, onStop, probesNeedConsent, className }) {
   const { t } = useI18n();
   if (running) {
     return (
@@ -983,6 +1028,7 @@ function Cta({ running, elapsed, canStart, onStart, onStop, className }) {
       type="button"
       onClick={onStart}
       disabled={!canStart}
+      title={probesNeedConsent ? t('bar.probeConsentWarn') : undefined}
       className={`flex shrink-0 items-center justify-center gap-2 rounded-[5%] bg-gradient-to-r from-amber-500 to-orange-600 px-5 py-2.5 text-[13px] font-bold text-white shadow-glow transition-all hover:brightness-110 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-40 disabled:shadow-none ${className || ''}`}
     >
       <PlayIcon className="h-3.5 w-3.5" />
@@ -1441,7 +1487,8 @@ export default function CommandBar({
   /* ---- licensing / trial UI ---- */
   me,
   license,
-  onOpenUpgrade
+  onOpenUpgrade,
+  probesNeedConsent
 }) {
   const normalized = normalizeUrlInput(url);
   const [loginOpen, setLoginOpen] = useState(false);
@@ -1457,7 +1504,7 @@ export default function CommandBar({
   const loginProps = { credentials, setCredentials, headed, setHeaded, running, open: loginOpen, setOpen: setLoginOpen };
   const nativeProps = { nativeCfg, setNativeCfg, running, open: nativeOpen, setOpen: setNativeOpen };
   const chaosProps = { chaosExtras, setChaosExtras, running, open: chaosOpen, setOpen: setChaosOpen };
-  const secProps = { secOpts, setSecOpts, running, open: secOpen, setOpen: setSecOpen };
+  const secProps = { secOpts, setSecOpts, running, open: secOpen, setOpen: setSecOpen, license, onOpenUpgrade };
   const urlProps = { url, setUrl, history, removeFromHistory, running, onStart, setError };
 
   return (
@@ -1495,7 +1542,8 @@ export default function CommandBar({
             <Cta
               running={running}
               elapsed={elapsed}
-              canStart={canStart}
+              canStart={canStart && !probesNeedConsent}
+              probesNeedConsent={probesNeedConsent}
               onStart={onStart}
               onStop={onStop}
               className="min-w-[150px] flex-1 sm:flex-none"

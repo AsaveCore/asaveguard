@@ -9,7 +9,7 @@
 /*    POST /api/login            password sign-in (env credentials)     */
 /*    POST /api/logout           clears the session cookie              */
 /*    GET  /api/events           SSE stream: state snapshot + logs      */
-/*    POST /api/start            Phase 1 placeholder (engine pending)   */
+/*    POST /api/start            shield check + audit log (engine p1)   */
 /*    POST /api/stop             noop ack                               */
 /*    POST /api/explain-report   rule-based plain-language summary      */
 /*    GET  /api/dev-report       placeholder (no engine results yet)    */
@@ -34,6 +34,10 @@
 /*  The Playwright test engine itself cannot run inside Workers —       */
 /*  run AsaveGuard via `npm start` on a Node.js server for full tests.  */
 /* ==================================================================== */
+
+/* Security Compliance Shield — shared forbidden-target list (the same
+   module the dashboard pre-check uses, so frontend & backend never drift). */
+import { findForbiddenTarget } from '../src/lib/blocked-targets.js';
 
 const SESSION_COOKIE = 'asvg_session';
 const DEVICE_COOKIE = 'asvg_dev';
@@ -191,6 +195,10 @@ function config(env) {
     TRIAL_RUNS: Math.max(0, parseInt(env.TRIAL_RUNS || '10', 10) || 10),
     /* free runs granted once per physical device (see user_quotas) */
     FREE_DEVICE_QUOTA: Math.max(0, parseInt(env.DEVICE_FREE_QUOTA || '10', 10) || 10),
+    /* Security Compliance Shield (anti-SSRF): localhost / private-IP
+       targets stay blocked in production. Set ALLOW_LOCAL_TARGETS="true"
+       ONLY in wrangler dev / local testing — never in prod. */
+    ALLOW_LOCAL_TARGETS: env.ALLOW_LOCAL_TARGETS === 'true',
     /* Dev accounts: DEV_EMAILS var ∪ default owner list ∪ the primary
        "admin" account (DB or env) — only they may point a test at this
        app itself (hard block for all other accounts, with a warning). */
@@ -295,6 +303,28 @@ async function sbRest(sb, path, { method = 'GET', body = null } = {}) {
   }
   const text = (await res.text().catch(() => '')).trim();
   return text ? JSON.parse(text) : [];
+}
+
+/* ---- Security Audit Log: append-only compliance trail (migration v6) ----
+   Every /api/start call writes one row BEFORE the scan pipeline runs:
+   who (user/e-mail/device), from where (IP/UA), what (target/mode) and
+   whether active probes + ownership consent were involved. Best-effort:
+   a missing/unreachable table only warns (fail-open for passive scans) —
+   the 403 rules (blacklist, consent) still run first, independent of DB. */
+async function insertScanAudit(sb, rec) {
+  if (!sb) return false;
+  try {
+    await sbRest(sb, 'scan_audit_logs', { method: 'POST', body: rec });
+    return true;
+  } catch (e) {
+    const msg = String(e && e.message ? e.message : e);
+    if (msg.includes('42P01')) {
+      log('warn', 'audit: scan_audit_logs missing — run docs/supabase-migration-v6-scan-audit-logs.sql');
+    } else {
+      log('warn', `audit: insert failed: ${msg.slice(0, 120)}`);
+    }
+    return false;
+  }
 }
 
 /* create-or-update an OAuth account by email (VIP promo included) → row.
@@ -903,8 +933,82 @@ async function handleApi(request, env, cfg, st, path) {
     } catch {
       /* invalid JSON */
     }
-    /* ---- protected-target guard: this app itself is off-limits (non-dev) ---- */
     const guardUrl = String(body.url || '').trim();
+    const scanMode = String(body.mode || 'smoke').toLowerCase();
+    const probesOn = body.active_probes_enabled === true;
+    const consentOn = body.ownership_consent_accepted === true;
+
+    /* resolve the account once — the audit trail needs the real identity
+       (never trust a client-supplied e-mail). Best effort: a DB hiccup
+       only nulls the identity fields, it does not block passive scans. */
+    let auditUser = null;
+    if (cfg.SUPABASE) {
+      try {
+        const rows = await sbRest(
+          cfg.SUPABASE,
+          `app_users?select=id,username,email&username=eq.${encodeURIComponent(startSession.u)}`
+        );
+        auditUser = Array.isArray(rows) && rows[0] ? rows[0] : null;
+      } catch (e) {
+        log('warn', `audit: account lookup failed: ${e && e.message ? e.message : e}`);
+      }
+    }
+
+    /* ---- Security Compliance Shield: forbidden-target blacklist ----
+       Runs BEFORE any scan pipeline and BEFORE any quota is consumed.
+       Localhost/private IPs stay blocked in prod (anti-SSRF). */
+    const banned = findForbiddenTarget(guardUrl, { allowLocal: cfg.ALLOW_LOCAL_TARGETS });
+    let blockReason = null;
+    if (banned) blockReason = `blacklist:${banned.type}:${banned.match}`;
+    else if (probesOn && !consentOn) blockReason = 'consent_missing';
+
+    /* ---- audit record — written before the scan runs (migration v6) ---- */
+    await insertScanAudit(cfg.SUPABASE, {
+      user_id: auditUser ? auditUser.id : null,
+      user_email: auditUser ? auditUser.email || null : null,
+      device_id: parseCookies(request)[DEVICE_COOKIE] || null,
+      ip_address:
+        request.headers.get('CF-Connecting-IP') ||
+        String(request.headers.get('X-Forwarded-For') || '').split(',')[0].trim() ||
+        null,
+      target_url: guardUrl || (body.targetType === 'native' ? 'app://native-target' : null),
+      scan_mode: scanMode,
+      active_probes_enabled: probesOn,
+      ownership_consent_accepted: consentOn,
+      user_agent: String(request.headers.get('User-Agent') || '').slice(0, 300),
+      block_reason: blockReason
+    });
+
+    /* ---- shield enforcement (403 — quota is never consumed here) ---- */
+    if (banned) {
+      await appendActLog(st, startSession.u, 'scan.blocked', `${guardUrl} (${banned.type}: ${banned.match})`);
+      log('warn', `SHIELD: forbidden target by ${startSession.u} → ${guardUrl} (${banned.match})`);
+      return json(
+        {
+          error:
+            'SECURITY & COMPLIANCE SHIELD: scanning banking, financial, government, education or major public domains is prohibited without written authorization (UU ITE). Your request metadata has been logged for compliance.',
+          code: 'FORBIDDEN_TARGET',
+          reason: banned.type,
+          match: banned.match
+        },
+        403
+      );
+    }
+
+    /* ---- active probes require explicit ownership consent ---- */
+    if (probesOn && !consentOn) {
+      await appendActLog(st, startSession.u, 'scan.blocked', `${guardUrl} (active probes without consent)`);
+      log('warn', `Active probes without ownership consent by ${startSession.u}`);
+      return json(
+        {
+          error: 'Active probes require the ownership consent checkbox to be accepted.',
+          code: 'OWNERSHIP_CONSENT_REQUIRED'
+        },
+        403
+      );
+    }
+
+    /* ---- protected-target guard: this app itself is off-limits (non-dev) ---- */
     if (guardUrl && !isDevSession(cfg, startSession) && isProtectedTarget(cfg, request, guardUrl)) {
       await appendActLog(st, startSession.u, 'scan.blocked', guardUrl);
       log('warn', `Blocked scan of protected target by ${startSession.u}`);
@@ -917,6 +1021,7 @@ async function handleApi(request, env, cfg, st, path) {
         403
       );
     }
+
     await appendActLog(st, startSession.u, 'scan.start', `${guardUrl || 'native target'} (${body.mode || 'smoke'})`);
     log('warn', `Start requested for ${body.url || 'target'} — engine not available in the Workers edition.`);
     return errResp(
