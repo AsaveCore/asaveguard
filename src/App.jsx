@@ -31,7 +31,7 @@ export default function App() {
 
   /* ---------------- auth gate ---------------- */
   // The dashboard renders for a valid session OR for an anonymous visitor
-  // burning the free trial (3 runs, enforced server-side on /api/start).
+  // burning the free trial (6 runs, enforced server-side on /api/start).
   // The server still protects non-trial API endpoints, so this gate is a
   // UX layer on top of real server-side enforcement.
   const [auth, setAuth] = useState('checking'); // checking | ok

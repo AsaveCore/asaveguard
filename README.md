@@ -18,11 +18,11 @@ The app ships with a public marketing landing page, a bilingual UI (EN/ID), OAut
 
 **Language toggle (EN | ID)** — a violet pill button on the landing page navbar, the login page and the dashboard top bar. The whole UI (landing, login, dashboard, popovers, modals, toasts) is translated; the choice persists in `localStorage` and defaults to the browser language (`id` → Indonesian, otherwise English). The AI assistant chat and the AI summary keep their own per-content language buttons.
 
-**Licensing (trial 3x → login → pay, VIP free forever)**
+**Licensing (trial 6x → login → pay, VIP free forever)**
 
 | Plan | Who | Runs |
 | --- | --- | --- |
-| `trial` | Anonymous device (before sign-in) and new accounts | **3 free runs** (`TRIAL_RUNS` env), counted per device cookie / per account, enforced server-side on `POST /api/start` |
+| `trial` | Anonymous device (before sign-in) and new accounts | **6 free runs** (`TRIAL_RUNS` env), counted per device cookie / per account, enforced server-side on `POST /api/start` |
 | `vip` | Emails in the VIP list — private, not listed here (table `public.vip_emails` ∪ `VIP_EMAILS` env / `server.js` defaults) | **Free forever, unlimited** — auto-promoted at OAuth login |
 | `paid` | Accounts activated after payment (SQL: `update public.app_users set plan='paid' where email=…`) | Unlimited |
 

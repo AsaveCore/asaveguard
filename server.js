@@ -49,7 +49,7 @@ app.use(express.json({ limit: '256kb' }));
 /*     upgrade requests in payments.                                   */
 /*   · Fallback (zero config): single env account + in-memory stores   */
 /*     for sessions, trial counters and OAuth accounts.                */
-/*  Plans: trial (3 free runs per device/account) · vip (email         */
+/*  Plans: trial (6 free runs per device/account) · vip (email         */
 /*  whitelist — free forever) · paid (activated after payment).        */
 /*  OAuth: sign-in with Google and GitHub (client IDs from .env).      */
 /* ------------------------------------------------------------------ */
@@ -62,7 +62,7 @@ const OAUTH_STATE_COOKIE = 'asvg_oauth';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 /* how many free runs a trial (anonymous device or trial account) gets */
-const TRIAL_LIMIT = Math.max(0, parseInt(process.env.TRIAL_RUNS || '3', 10) || 3);
+const TRIAL_LIMIT = Math.max(0, parseInt(process.env.TRIAL_RUNS || '6', 10) || 6);
 
 /* VIP emails = built-in defaults ∪ VIP_EMAILS env ∪ vip_emails table (DB) */
 const VIP_EMAILS_DEFAULT = [
@@ -213,7 +213,7 @@ app.use((req, res, next) => {
 });
 
 /* resolve the license for a run request: VIP/paid → unlimited, trial →
-   3 runs (per account when signed in, per device cookie when anonymous).
+   6 runs (per account when signed in, per device cookie when anonymous).
    Counters are incremented BEFORE the run starts. */
 async function resolveLicense(req) {
   const sess = req.authUser || (await isValidSession(extractToken(req)));
@@ -273,7 +273,7 @@ async function upsertOauthUser({ email, name }) {
 }
 
 /* guard /api/* — a small whitelist stays open so anonymous visitors can use
-   their free trial (3 runs, enforced on /api/start); everything else needs a
+   their free trial (6 runs, enforced on /api/start); everything else needs a
    session. Static /screenshots files are open because trial users must see
    the bug evidence of their runs. */
 const PUBLIC_API = new Set([
@@ -739,7 +739,7 @@ app.post('/api/start', async (req, res) => {
   const wantsProxy = mode === 'chaos' && (extras.faults !== 'off' || isNative);
 
   /* ---- trial / plan license gate (AFTER validation so a bad request never
-         burns a free run): trial = 3 runs, vip/paid = unlimited ---- */
+         burns a free run): trial = 6 runs, vip/paid = unlimited ---- */
   const lic = await resolveLicense(req);
   state.runUserId = req.authUser?.userId || null; // for test_runs history (DB mode)
   if (!lic.allowed) {

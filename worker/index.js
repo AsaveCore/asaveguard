@@ -104,7 +104,7 @@ function config(env) {
     /* Without an explicit SESSION_SECRET the token key is derived from the
        admin password — fine for evaluation, but set the secret in prod. */
     SESSION_SECRET: env.SESSION_SECRET || `asvg-${env.AUTH_PASSWORD || 'asaveguard'}-hmac`,
-    TRIAL_RUNS: Math.max(0, parseInt(env.TRIAL_RUNS || '3', 10) || 3),
+    TRIAL_RUNS: Math.max(0, parseInt(env.TRIAL_RUNS || '6', 10) || 6),
     VIP: new Set([...VIP_EMAILS_DEFAULT, ...String(env.VIP_EMAILS || '').split(',').map((s) => s.trim()).filter(Boolean)])
   };
 }
@@ -347,7 +347,7 @@ const KB = {
       { keys: ['unreachable', 'timeout', 'tidak bisa dibuka'], a: 'Target unreachable berarti URL target tidak bisa dibuka dalam batas waktu. Pastikan URL lengkap dengan http:// atau https:// lalu coba lagi.' },
       { keys: ['pdf', 'laporan', 'report', 'unduh', 'download'], a: 'Selesaikan satu tes, lalu klik "Download PDF" di kartu AI Summary. PDF memuat skor QA, statistik, temuan + screenshot, dan saran perbaikan.' },
       { keys: ['aman', 'produksi', 'merusak', 'bahaya'], a: 'Probe didesain aman: SQLi hanya tautologi SELECT tanpa DROP/DELETE, payload XSS tidak destruktif. Gunakan akun tes dan uji di staging bila memungkinkan.' },
-      { keys: ['trial', 'gratis', 'kuota', 'limit', 'bayar', 'harga'], a: 'Plan trial memberi 3 run gratis per perangkat/akun. Email VIP terdaftar gratis selamanya. Akun admin bawaan berplan VIP.' },
+      { keys: ['trial', 'gratis', 'kuota', 'limit', 'bayar', 'harga'], a: 'Plan trial memberi 6 run gratis per perangkat/akun. Email VIP terdaftar gratis selamanya. Akun admin bawaan berplan VIP.' },
       { keys: ['worker', 'cloudflare', 'engine', 'playwright'], a: 'Edisi Workers menyajikan UI + API di jaringan global Cloudflare. Engine Playwright tidak bisa berjalan di serverless — gunakan edisi Node.js (`npm start`) untuk menjalankan tes penuh.' },
       { keys: ['auto-login', 'login', 'kredensial'], a: 'Auto-Login mengisi form login target otomatis sebelum crawl. Isi username + password di popover Auto-Login pada bar konfigurasi.' },
       { keys: ['security', 'keamanan', 'sqli', 'xss'], a: 'Security Scan memeriksa header keamanan, cookie, CORS, file sensitif (.env/.git), SQL injection, XSS reflektif, hingga panel admin yang terekspos.' },
@@ -369,7 +369,7 @@ const KB = {
       { keys: ['unreachable', 'timeout'], a: 'Target unreachable means the URL did not respond in time. Make sure the URL includes http:// or https:// and try again.' },
       { keys: ['pdf', 'report', 'download'], a: 'Finish a run first, then click "Download PDF" on the AI Summary card. The PDF contains the QA score, stats, findings + screenshots, and fixes.' },
       { keys: ['safe', 'production', 'dangerous'], a: 'Probes are designed to be safe: SQLi uses SELECT-only tautologies (no DROP/DELETE) and XSS payloads are non-destructive. Still, use a test account and prefer staging.' },
-      { keys: ['trial', 'free', 'quota', 'limit', 'price'], a: 'The trial plan grants 3 free runs per device/account. Listed VIP emails are free forever. The default admin account has the VIP plan.' },
+      { keys: ['trial', 'free', 'quota', 'limit', 'price'], a: 'The trial plan grants 6 free runs per device/account. Listed VIP emails are free forever. The default admin account has the VIP plan.' },
       { keys: ['worker', 'cloudflare', 'engine', 'playwright'], a: 'The Workers edition serves the UI + API from Cloudflare\u2019s global network. Playwright cannot run serverless — use the Node.js edition (`npm start`) for full test runs.' },
       { keys: ['auto-login', 'login', 'credential'], a: 'Auto-Login fills the target app\u2019s login form before crawling. Set the username + password in the Auto-Login popover on the command bar.' },
       { keys: ['security', 'sqli', 'xss'], a: 'Security Scan checks security headers, cookies, CORS, sensitive files (.env/.git), SQL injection, reflected XSS, and exposed admin panels.' },

@@ -107,7 +107,7 @@ Lalu buka URL-nya di browser: landing page → login → dashboard.
 | --- | --- |
 | Landing page, Login (EN/ID), tema gelap/terang | Aktif |
 | Login username/password + cookie HttpOnly (HMAC stateless) | Aktif |
-| Badge trial (3 run) + daftar VIP + permintaan upgrade (KV) | Aktif |
+| Badge trial (6 run) + permintaan upgrade (KV) | Aktif |
 | Dashboard: CommandBar, Terminal, KPI, Discovery Feed, CCTV shell | Aktif (idle) |
 | AI Assistant (basis pengetahuan lokal EN/ID) | Aktif |
 | AI Summary (mesin aturan lokal) | Aktif (terpanggil setelah run) |
