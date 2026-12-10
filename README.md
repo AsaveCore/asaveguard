@@ -227,7 +227,7 @@ Example: `POST /api/start { "url": "http://localhost:8100", "mode": "security", 
 | `AUTH_USERNAME` | `admin` | Login username for the dashboard (fallback mode, see `.env`) |
 | `AUTH_PASSWORD` | `asaveguard` | Login password for the dashboard (fallback mode, see `.env`) |
 | `DATABASE_URL` | — | Supabase/PostgreSQL connection string → multi-account mode (`app_users`, persistent sessions, trial counters, payments) |
-| `TRIAL_RUNS` | `3` | Free runs per trial device/account (VIP & paid = unlimited) |
+| `TRIAL_RUNS` | `6` | Free runs per trial device/account (VIP & paid = unlimited) |
 | `VIP_EMAILS` | — | Extra VIP emails (comma-separated), union of the built-in defaults and the `vip_emails` table |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | — | Google OAuth → "Continue with Google" (redirect `http://localhost:3000/api/auth/google/callback`) |
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | — | GitHub OAuth → "Continue with GitHub" (callback `http://localhost:3000/api/auth/github/callback`) |

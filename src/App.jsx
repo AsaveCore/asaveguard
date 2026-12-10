@@ -453,7 +453,7 @@ export default function App() {
       <PaywallModal
         open={paywallOpen}
         used={license ? license.runsUsed : undefined}
-        limit={license ? license.trialLimit : 3}
+        limit={license ? license.trialLimit : 6}
         onClose={() => setPaywallOpen(false)}
         onUpgrade={() => {
           setPaywallOpen(false);

@@ -89,7 +89,7 @@ Perintah berguna sehari-hari:
 
 ```bash
 curl -s https://asaveguard.<subdomain>.workers.dev/api/trial
-# {"authenticated":false,...,"plan":"trial","trialLimit":3,"remaining":3,...}
+# {"authenticated":false,...,"plan":"trial","trialLimit":6,"remaining":6,...}
 
 curl -s -X POST https://asaveguard.<subdomain>.workers.dev/api/login \
   -H 'Content-Type: application/json' \

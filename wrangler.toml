@@ -16,7 +16,7 @@ binding = "ASSETS"
 not_found_handling = "single-page-application"   # /login & /app serve index.html
 
 [vars]
-TRIAL_RUNS = "3"
+TRIAL_RUNS = "6"
 
 # ----------------------------------------------------------------
 # OPTIONAL — persistent trial counters (recommended for production)
