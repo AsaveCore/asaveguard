@@ -56,13 +56,20 @@ export function normalizeUrlInput(raw) {
   }
 }
 
-/* Protected targets — AsaveGuard itself only. Exact full-hostname match:
-   the app's own production host, the host actually serving the page
-   (window.location.hostname), and the workers.dev app host. The rest of
-   pundify.tech — the root domain and sibling subdomains such as
-   asavecore.pundify.tech — is NOT protected and stays scannable.
+/* Protected targets — AsaveGuard itself ONLY, by exact full hostname:
+   the app's production host, the app's own workers.dev deployment host,
+   and the host actually serving the page (window.location.hostname).
+   Everything else on managed hosting platforms (*.workers.dev of other
+   projects, *.pages.dev, *.vercel.app, *.netlify.app) and the pundify.tech
+   root/sibling subdomains stays fully scannable — the blacklist whitelist
+   (blocked-targets.js) guarantees the platforms are never forbidden.
    Client-side pre-check so regular users get an instant warning; the
    Worker /api/start enforces it server-side (DEV accounts bypass there). */
+const PROTECTED_HOSTS = new Set([
+  'asaveguard.pundify.tech',
+  'asaveguard.orcap180.workers.dev' // the app's own Workers deployment
+]);
+
 export function isProtectedTarget(raw) {
   const t = String(raw || '').trim().toLowerCase();
   if (!t) return false;
@@ -73,7 +80,7 @@ export function isProtectedTarget(raw) {
     return false;
   }
   if (!host) return false;
-  if (host === 'asaveguard.pundify.tech') return true;
+  if (PROTECTED_HOSTS.has(host)) return true;
   /* this app itself, wherever it is served from — exact hostname only.
      In local dev the app runs on localhost and localhost targets stay
      scannable, so loopback self-hosts are exempt here. */
@@ -82,7 +89,6 @@ export function isProtectedTarget(raw) {
   if (selfHost && selfHost !== 'localhost' && selfHost !== '127.0.0.1' && host === selfHost) {
     return true;
   }
-  if (host === 'asaveguard.workers.dev' || host.endsWith('.asaveguard.workers.dev')) return true;
   return false;
 }
 

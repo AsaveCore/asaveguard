@@ -1,5 +1,5 @@
 /* ==================================================================== */
-/*  AsaveGuard — Cloudflare Workers Edition (Phase 1: UI + API shell)   */
+/*  AsaveGuard — Cloudflare Workers Edition (Phase 2: live engine)      */
 /*                                                                      */
 /*  Serves the built React UI (dist/) as static assets and implements   */
 /*  the dashboard API surface the SPA expects:                          */
@@ -8,12 +8,13 @@
 /*    GET  /api/auth/check       session check (always 200)             */
 /*    POST /api/login            password sign-in (env credentials)     */
 /*    POST /api/logout           clears the session cookie              */
-/*    GET  /api/events           SSE stream: state snapshot + logs      */
-/*    POST /api/start            shield check + audit log (engine p1)   */
-/*    POST /api/stop             noop ack                               */
+/*    GET  /api/events           SSE live feed (scan DO: frames/logs)   */
+/*    POST /api/start            shield + audit + quota → real scan     */
+/*                               (Browser Rendering Durable Object)     */
+/*    POST /api/stop             aborts the running scan                */
 /*    POST /api/explain-report   rule-based plain-language summary      */
-/*    GET  /api/dev-report       placeholder (no engine results yet)    */
-/*    GET  /api/report.pdf       placeholder (no engine results yet)    */
+/*    GET  /api/dev-report       Dev Mode technical report (scan DO)    */
+/*    GET  /api/report.pdf       placeholder (PDF report is Node-only)  */
 /*    POST /api/billing/request  upgrade request → payments table        */
 /*    GET  /api/billing/request   pending upgrade request (modal reopen) */
 /*    POST /api/assistant        local knowledge-base assistant EN/ID   */
@@ -31,13 +32,18 @@
 /*  requires a valid session — /app and all other endpoints answer 401  */
 /*  or redirect to /login for anonymous visitors. No anonymous access.  */
 /*                                                                      */
-/*  The Playwright test engine itself cannot run inside Workers —       */
-/*  run AsaveGuard via `npm start` on a Node.js server for full tests.  */
+/*  The scan engine runs inside the ScanCoordinator Durable Object      */
+/*  (worker/scan-do.js): Cloudflare Browser Rendering headless Chromium */
+/*  + live SSE fan-out — see wrangler.toml [browser] + [durable_objects].*/
 /* ==================================================================== */
 
 /* Security Compliance Shield — shared forbidden-target list (the same
    module the dashboard pre-check uses, so frontend & backend never drift). */
 import { findForbiddenTarget } from '../src/lib/blocked-targets.js';
+
+/* Scan engine + SSE coordinator — the class MUST be exported from this
+   entry module for wrangler to register the Durable Object binding. */
+export { ScanCoordinator } from './scan-do.js';
 
 const SESSION_COOKIE = 'asvg_session';
 const DEVICE_COOKIE = 'asvg_dev';
@@ -414,12 +420,16 @@ async function appendActLog(st, username, action, detail = null) {
   }
 }
 
-/* Protected targets — the AsaveGuard app itself (exact full-hostname match:
-   the production host, the host serving this request, PUBLIC_ORIGIN, and
-   the workers.dev app host). The rest of pundify.tech — the root domain
-   and sibling subdomains such as asavecore.pundify.tech — is NOT protected
-   and stays scannable. Regular accounts get a hard block + warning; DEV
-   accounts bypass the guard. */
+/* Protected targets — AsaveGuard itself ONLY, by exact full hostname:
+   the production host, the app's own workers.dev deployment host, the
+   host serving this request and PUBLIC_ORIGIN. Every other *.workers.dev
+   (including the user's other projects), *.pages.dev, *.vercel.app and
+   *.netlify.app is whitelisted by the shield and fully scannable.
+   Regular accounts get a hard block + warning; DEV accounts bypass. */
+const PROTECTED_HOSTS = new Set([
+  'asaveguard.pundify.tech',
+  'asaveguard.orcap180.workers.dev' // the app's own Workers deployment
+]);
 function isProtectedTarget(cfg, request, raw) {
   const t = String(raw || '').trim().toLowerCase();
   if (!t) return false;
@@ -430,14 +440,12 @@ function isProtectedTarget(cfg, request, raw) {
     return false;
   }
   if (!host) return false;
-  const hosts = new Set(['asaveguard.pundify.tech']);
+  const hosts = new Set(PROTECTED_HOSTS);
   try { hosts.add(new URL(request.url).hostname); } catch { /* ignore */ }
   if (cfg.PUBLIC_ORIGIN) {
     try { hosts.add(new URL(cfg.PUBLIC_ORIGIN).hostname); } catch { /* ignore */ }
   }
-  if (hosts.has(host)) return true;
-  if (host === 'asaveguard.workers.dev' || host.endsWith('.asaveguard.workers.dev')) return true;
-  return false;
+  return hosts.has(host);
 }
 
 /* Dev check for a session — the d flag is minted into the token at login
@@ -626,7 +634,9 @@ async function trialInfo(request, env, cfg, st) {
 }
 
 /* -------------------------------------------------------------------- */
-/*  Live state + SSE (per isolate; placeholder engine state)             */
+/*  Live state + SSE — the live feed lives in the ScanCoordinator        */
+/*  Durable Object (worker/scan-do.js) so every /api/events client sees  */
+/*  the same run regardless of which isolate serves the request.         */
 /* -------------------------------------------------------------------- */
 
 const state = (globalThis.__ASVG_STATE__ ||= {
@@ -646,56 +656,13 @@ function log(level, msg) {
   return entry;
 }
 
-function snapshot() {
-  return {
-    status: state.status,
-    startedAt: state.startedAt,
-    finishedAt: state.finishedAt,
-    target: state.target,
-    stats: state.stats,
-    issues: state.issues
-  };
-}
-
-const sseEvent = (event, data) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-
-function sseResponse(request) {
-  const stream = new ReadableStream({
-    async start(controller) {
-      const push = (s) => {
-        try {
-          controller.enqueue(enc.encode(s));
-        } catch {
-          /* client gone */
-        }
-      };
-      push(sseEvent('state', snapshot()));
-      for (const entry of state.logs.slice(-100)) push(sseEvent('log', entry));
-      const hello = log('info', 'AsaveGuard Workers edition connected — Phase 1: UI + API layer.');
-      push(sseEvent('log', hello));
-      push(sseEvent('status', { status: state.status }));
-
-      /* keepalive pings keep proxies + EventSource healthy; close after 1h */
-      for (let i = 0; i < 240; i++) {
-        if (request.signal && request.signal.aborted) break;
-        await new Promise((r) => setTimeout(r, 15000));
-        push(': keepalive\n\n');
-      }
-      try {
-        controller.close();
-      } catch {
-        /* already closed */
-      }
-    }
-  });
-  return new Response(stream, {
-    headers: {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      'X-Accel-Buffering': 'no'
-    }
-  });
-}
+/* Singleton scan coordinator stub — one DO instance owns the run state. */
+const scanStub = (env) => {
+  if (!env.SCAN_COORD || typeof env.SCAN_COORD.idFromName !== 'function') {
+    throw new Error('SCAN_COORD binding missing — redeploy with the durable_objects config.');
+  }
+  return env.SCAN_COORD.get(env.SCAN_COORD.idFromName('scan'));
+};
 
 /* -------------------------------------------------------------------- */
 /*  Rule-based plain-language summary (EN / ID)                          */
@@ -753,21 +720,21 @@ function ruleSummary(report, language) {
 
 const KB = {
   id: {
-    app: 'AsaveGuard adalah aplikasi QA Tester mandiri (React + API). Di edisi Cloudflare Workers ini, antarmuka, login, trial, dan API sudah aktif; engine pengujian Playwright berjalan pada edisi server Node.js (`npm start`).',
+    app: 'AsaveGuard adalah aplikasi QA Tester mandiri (React + API). Edisi Cloudflare Workers kini menjalankan engine pengujian sungguhan: headless Chromium via Cloudflare Browser Rendering (@cloudflare/playwright) — element discovery, chaos click, audit keamanan, dan Live CCTV screenshot langsung dari edge.',
     guide: [
       'Isi kolom URL dengan alamat target lengkap (http:// atau https://).',
       'Pilih mode: Smoke Test, Security Scan, atau Chaos Stress.',
       'Opsional: isi Auto-Login agar tester bisa masuk ke halaman berproteksi.',
       'Tekan Start Test dan pantau Terminal serta KPI secara realtime.',
       'Setelah selesai: lihat AI Summary, Bug Inspector, dan unduh PDF.',
-      'Catatan edisi Workers: Start Test saat ini masih placeholder — jalankan edisi Node.js untuk tes nyata.'
+      'Tekan Start Test — scan berjalan nyata di Cloudflare Browser Rendering dan hasilnya live di CCTV, Terminal, Discovery & AI Summary.'
     ],
     faq: [
       { keys: ['unreachable', 'timeout', 'tidak bisa dibuka'], a: 'Target unreachable berarti URL target tidak bisa dibuka dalam batas waktu. Pastikan URL lengkap dengan http:// atau https:// lalu coba lagi.' },
       { keys: ['pdf', 'laporan', 'report', 'unduh', 'download'], a: 'Selesaikan satu tes, lalu klik "Download PDF" di kartu AI Summary. PDF memuat skor QA, statistik, temuan + screenshot, dan saran perbaikan.' },
       { keys: ['aman', 'produksi', 'merusak', 'bahaya'], a: 'Probe didesain aman: SQLi hanya tautologi SELECT tanpa DROP/DELETE, payload XSS tidak destruktif. Gunakan akun tes dan uji di staging bila memungkinkan.' },
       { keys: ['trial', 'gratis', 'kuota', 'limit', 'bayar', 'harga'], a: 'Plan trial memberi 10 run gratis per akun setelah login. Email VIP terdaftar gratis selamanya. Akun admin bawaan berplan VIP.' },
-      { keys: ['worker', 'cloudflare', 'engine', 'playwright'], a: 'Edisi Workers menyajikan UI + API di jaringan global Cloudflare. Engine Playwright tidak bisa berjalan di serverless — gunakan edisi Node.js (`npm start`) untuk menjalankan tes penuh.' },
+      { keys: ['worker', 'cloudflare', 'engine', 'playwright'], a: 'Edisi Workers menjalankan engine sungguhan lewat Cloudflare Browser Rendering (Durable Object + @cloudflare/playwright). Aplikasi staging (*.workers.dev, *.pages.dev, *.vercel.app, *.netlify.app) sepenuhnya diizinkan untuk dipindai.' },
       { keys: ['auto-login', 'login', 'kredensial'], a: 'Auto-Login mengisi form login target otomatis sebelum crawl. Isi username + password di popover Auto-Login pada bar konfigurasi.' },
       { keys: ['security', 'keamanan', 'sqli', 'xss'], a: 'Security Scan memeriksa header keamanan, cookie, CORS, file sensitif (.env/.git), SQL injection, XSS reflektif, hingga panel admin yang terekspos.' },
       { keys: ['bahasa', 'language', 'indonesia', 'english'], a: 'Tombol EN|ID ada di navbar, halaman login, dan header asisten. AI Summary juga punya tombol bahasa tersendiri.' }
@@ -775,21 +742,21 @@ const KB = {
     fallback: 'Saya belum punya jawaban pasti di basis pengetahuan lokal. Coba tanya tentang: cara pakai, mode tes, Auto-Login, PDF, trial/VIP, atau edisi Cloudflare Workers.'
   },
   en: {
-    app: 'AsaveGuard is a standalone QA Tester (React + API). In this Cloudflare Workers edition the UI, sign-in, trial and API layer are live; the Playwright test engine runs on the Node.js server edition (`npm start`).',
+    app: 'AsaveGuard is a standalone QA Tester (React + API). The Cloudflare Workers edition now runs the REAL engine: headless Chromium via Cloudflare Browser Rendering (@cloudflare/playwright) — element discovery, chaos clicks, security audit and Live CCTV screenshots straight from the edge.',
     guide: [
       'Enter a full target URL (http:// or https://).',
       'Pick a mode: Smoke Test, Security Scan, or Chaos Stress.',
       'Optional: fill Auto-Login so the tester can enter protected pages.',
       'Press Start Test and watch the Terminal and KPIs in real time.',
       'When finished: check the AI Summary, Bug Inspector, and download the PDF.',
-      'Workers edition note: Start Test is a placeholder for now — run the Node.js edition for real tests.'
+      'Press Start Test — a real scan runs on Cloudflare Browser Rendering and streams into the CCTV, Terminal, Discovery & AI Summary panels.'
     ],
     faq: [
       { keys: ['unreachable', 'timeout'], a: 'Target unreachable means the URL did not respond in time. Make sure the URL includes http:// or https:// and try again.' },
       { keys: ['pdf', 'report', 'download'], a: 'Finish a run first, then click "Download PDF" on the AI Summary card. The PDF contains the QA score, stats, findings + screenshots, and fixes.' },
       { keys: ['safe', 'production', 'dangerous'], a: 'Probes are designed to be safe: SQLi uses SELECT-only tautologies (no DROP/DELETE) and XSS payloads are non-destructive. Still, use a test account and prefer staging.' },
       { keys: ['trial', 'free', 'quota', 'limit', 'price'], a: 'The trial plan grants 10 free runs per account after sign-in. Listed VIP emails are free forever. The default admin account has the VIP plan.' },
-      { keys: ['worker', 'cloudflare', 'engine', 'playwright'], a: 'The Workers edition serves the UI + API from Cloudflare\u2019s global network. Playwright cannot run serverless — use the Node.js edition (`npm start`) for full test runs.' },
+      { keys: ['worker', 'cloudflare', 'engine', 'playwright'], a: 'The Workers edition runs the real engine through Cloudflare Browser Rendering (Durable Object + @cloudflare/playwright). Staging apps (*.workers.dev, *.pages.dev, *.vercel.app, *.netlify.app) are fully whitelisted for scanning.' },
       { keys: ['auto-login', 'login', 'credential'], a: 'Auto-Login fills the target app\u2019s login form before crawling. Set the username + password in the Auto-Login popover on the command bar.' },
       { keys: ['security', 'sqli', 'xss'], a: 'Security Scan checks security headers, cookies, CORS, sensitive files (.env/.git), SQL injection, reflected XSS, and exposed admin panels.' },
       { keys: ['language', 'indonesian', 'english'], a: 'The EN|ID toggle lives on the navbar, login page, and assistant header. The AI Summary card has its own language button too.' }
@@ -823,7 +790,7 @@ function assistantReply(question, language) {
 /*  Router                                                               */
 /* -------------------------------------------------------------------- */
 
-async function handleApi(request, env, cfg, st, path) {
+async function handleApi(request, env, cfg, st, path, ctx) {
   const method = request.method.toUpperCase();
   const url = new URL(request.url);
 
@@ -922,7 +889,12 @@ async function handleApi(request, env, cfg, st, path) {
     });
   }
 
-  if (path === '/api/events' && method === 'GET') return sseResponse(request);
+  if (path === '/api/events' && method === 'GET') {
+    /* the live feed is owned by the scan Durable Object — one stream per
+       dashboard client, fanned out from the same instance that runs the
+       scan (see worker/scan-do.js) */
+    return scanStub(env).fetch(new URL(request.url).toString(), request);
+  }
 
   if (path === '/api/start' && method === 'POST') {
     /* the free trial is bound to an account — anonymous calls must sign in */
@@ -1026,14 +998,81 @@ async function handleApi(request, env, cfg, st, path) {
     }
 
     await appendActLog(st, startSession.u, 'scan.start', `${guardUrl || 'native target'} (${body.mode || 'smoke'})`);
-    log('warn', `Start requested for ${body.url || 'target'} — engine not available in the Workers edition.`);
-    return errResp(
-      'The test engine (Playwright) needs a full Node.js server and cannot run inside Cloudflare Workers. This Workers edition (Phase 1) serves the UI, accounts, trial and API. Run `npm start` on a Node.js host for real test runs.',
-      503
+
+    /* ---- quota: one credit per started run (403 paths above never consume).
+       Unlimited (VIP/paid/dev) accounts skip both the check and the debit. */
+    const ti = await trialInfo(request, env, cfg, st);
+    const unlimitedRun = ti.info.unlimited || isDevSession(cfg, startSession);
+    if (!unlimitedRun && ti.info.remaining === 0) {
+      await appendActLog(st, startSession.u, 'scan.quota_exhausted', String(ti.info.runsUsed));
+      return json({ error: 'Free runs exhausted — upgrade to Pro to keep testing.', used: ti.info.runsUsed, remaining: 0 }, 402);
+    }
+
+    /* ---- engine handoff: the scan runs inside the ScanCoordinator Durable
+       Object (Browser Rendering + SSE fan-out). This request stays open for
+       the duration of the run; ctx.waitUntil keeps it alive even if the
+       dashboard tab disconnects mid-scan. */
+    const origin = url.origin;
+    const startPromise = scanStub(env).fetch(
+      `${origin}/api/start`,
+      new Request(`${origin}/api/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: guardUrl,
+          mode: scanMode,
+          viewportMode: String(body.viewportMode || 'desktop'),
+          credentials: body.credentials || null,
+          active_probes_enabled: probesOn,
+          ownership_consent_accepted: consentOn
+        })
+      })
     );
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(startPromise.then(() => {}).catch(() => {}));
+    }
+    let doRes;
+    try {
+      doRes = await startPromise;
+    } catch (e) {
+      return errResp(`Scan engine unavailable: ${e && e.message ? e.message : e}`, 500);
+    }
+    if (doRes.status === 409) {
+      const d = await doRes.json().catch(() => ({}));
+      return json({ error: d.error || 'A test is already running.', code: 'SCAN_IN_PROGRESS' }, 409);
+    }
+    if (!doRes.ok) {
+      const d = await doRes.json().catch(() => ({}));
+      return errResp(d.error || 'Scan engine failed.', doRes.status);
+    }
+
+    /* the run consumed one trial credit — debit user_quotas via RPC (v6)
+       with the KV counter as fallback while the migration is not applied */
+    if (!unlimitedRun) {
+      let debited = false;
+      if (cfg.SUPABASE) {
+        try {
+          await sbRpc(cfg.SUPABASE, 'consume_device_run', {
+            p_username: startSession.u,
+            p_device_id: parseCookies(request)[DEVICE_COOKIE] || null
+          });
+          debited = true;
+        } catch {
+          /* v6 migration not applied yet → KV counter fallback below */
+        }
+      }
+      if (!debited) await st.put(ti.counterKey, String(ti.info.runsUsed + 1));
+    }
+
+    log('ok', `Scan started for ${guardUrl} (${scanMode}) — engine: Browser Rendering.`);
+    return doRes; // { ok: true, target, mode, report }
   }
 
-  if (path === '/api/stop' && method === 'POST') return json({ ok: true, status: state.status });
+  if (path === '/api/stop' && method === 'POST') {
+    return scanStub(env).fetch(new URL(request.url).origin + '/api/stop', {
+      method: 'POST'
+    });
+  }
 
   if (path === '/api/explain-report' && method === 'POST') {
     let body = {};
@@ -1047,7 +1086,7 @@ async function handleApi(request, env, cfg, st, path) {
   }
 
   if (path === '/api/dev-report' && method === 'GET') {
-    return errResp('No test results yet — the test engine is not part of the Workers edition (Phase 1).', 404);
+    return scanStub(env).fetch(new URL(request.url).origin + '/api/dev-report');
   }
 
   if (path === '/api/report.pdf' && method === 'GET') {
@@ -1588,7 +1627,7 @@ export default {
 
     if (pathname.startsWith('/api/') || pathname === '/api') {
       try {
-        return await handleApi(request, env, cfg, st, pathname);
+        return await handleApi(request, env, cfg, st, pathname, ctx);
       } catch (e) {
         return errResp(`API error: ${e && e.message ? e.message : 'unknown'}`, 500);
       }

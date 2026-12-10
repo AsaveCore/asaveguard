@@ -60,9 +60,11 @@ export default function Lightbox({ issue, onClose }) {
         </header>
 
         <div className="scrollbar-thin flex-1 overflow-y-auto bg-charcoal-950">
-          {issue.screenshot ? (
+          {/* Workers edition embeds evidence as a data URL (screenshotData);
+              the Node.js edition references files under /screenshots. */}
+          {issue.screenshotData || issue.screenshot ? (
             <img
-              src={`/screenshots/${issue.screenshot}`}
+              src={issue.screenshotData || `/screenshots/${issue.screenshot}`}
               alt={`Screenshot bug: ${issue.title}`}
               className="mx-auto max-h-[62vh] w-auto max-w-full object-contain"
             />

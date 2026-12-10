@@ -98,7 +98,9 @@ function IssueAccordion({ issue, open, onToggle, onOpenScreenshot, index }) {
             </p>
           )}
 
-          {issue.screenshot && (
+          {/* Workers edition embeds evidence as a data URL (screenshotData);
+              the Node.js edition references files under /screenshots. */}
+          {(issue.screenshotData || issue.screenshot) && (
             <button
               type="button"
               className="group relative mt-2.5 block w-full overflow-hidden rounded-lg border border-slate-200 dark:border-white/10"
@@ -106,7 +108,7 @@ function IssueAccordion({ issue, open, onToggle, onOpenScreenshot, index }) {
               aria-label="Open screenshot"
             >
               <img
-                src={`/screenshots/${issue.screenshot}`}
+                src={issue.screenshotData || `/screenshots/${issue.screenshot}`}
                 alt={`Screenshot bug: ${issue.title}`}
                 className="h-36 w-full object-cover object-top transition-transform duration-200 group-hover:scale-[1.03] sm:h-40"
                 loading="lazy"

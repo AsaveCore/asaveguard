@@ -5,6 +5,11 @@
    Pure ESM, zero dependencies — safe for wrangler/esbuild + vite.
 
    Matching rules:
+   • hosting whitelist → managed staging/deployment platforms
+                     (*.workers.dev, *.pages.dev, *.vercel.app,
+                     *.netlify.app) are ALWAYS allowed — never blocked
+                     by the blacklist. Protecting AsaveGuard itself is
+                     a separate exact-hostname rule (isProtectedTarget).
    • suffix list   → hostname === suffix (without dot) or endsWith(suffix)
    • domain list   → hostname === domain or endsWith('.' + domain)
                      (so subdomains like mail.google.com are covered)
@@ -70,6 +75,17 @@ export const FORBIDDEN_DOMAINS = [
 /* Anti-SSRF: cloud metadata / link-local diblokir SELALU (dev maupun prod) */
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 
+/* Managed hosting / deployment platforms — staging apps live here, so the
+   blacklist must never fire on them (full-scan whitelist, any subdomain).
+   AsaveGuard's own exact hostname is still blocked separately by
+   isProtectedTarget (frontend util.js + Worker + Node server). */
+export const ALLOWED_HOST_SUFFIXES = [
+  '.workers.dev', // Cloudflare Workers (incl. *.workers.dev of other projects)
+  '.pages.dev', // Cloudflare Pages previews & productions
+  '.vercel.app', // Vercel deployments
+  '.netlify.app' // Netlify deployments
+];
+
 /* parse any user input into a hostname — works with or without a scheme,
    with or without a port, and for bare IPs / localhost input */
 function hostnameOf(raw) {
@@ -113,6 +129,13 @@ export function findForbiddenTarget(rawInput, { allowLocal = false } = {}) {
       return allowLocal ? null : { type: 'ip', match: host };
     }
     return null;
+  }
+
+  /* hosting platforms (staging/deployment) — ALWAYS allowed, before the
+     blacklist so *.workers.dev / *.pages.dev / *.vercel.app /
+     *.netlify.app can be scanned without hindrance */
+  for (const s of ALLOWED_HOST_SUFFIXES) {
+    if (host === s.slice(1) || host.endsWith(s)) return null;
   }
 
   /* banned domain list — subdomains included */

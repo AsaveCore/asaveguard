@@ -1,17 +1,24 @@
 # Deploy AsaveGuard ke Cloudflare Workers
 
 Edisi Workers menjalankan **UI React + API dashboard** di jaringan global Cloudflare
-(workers.dev / domain custom). Engine pengujian Playwright **tidak bisa berjalan di
-Workers** (serverless tidak bisa menyalakan Chromium), jadi tombol **Start Test** saat
-ini masih placeholder — fase 1 sesuai rencana. Untuk tes penuh, jalankan edisi Node.js
-(`npm start`) di VPS/komputer Anda sendiri, boleh dikombinasikan dengan Cloudflare Tunnel.
+(workers.dev / domain custom). Sejak fase 2, tombol **Start Test** menjalankan scan
+SUNGGUHAN lewat **Cloudflare Browser Rendering** (headless Chromium di edge, driver
+`@cloudflare/playwright`) yang hidup di dalam Durable Object `ScanCoordinator`:
+element discovery, chaos click, audit keamanan, dan Live CCTV screenshot dipantau
+langsung dari dashboard. Kuota tetap berlaku (1 run per scan; whitelist penuh untuk
+`*.workers.dev`, `*.pages.dev`, `*.vercel.app`, `*.netlify.app`).
+
+**Syarat engine:** plan Workers **Paid** (Browser Rendering tidak tersedia di Free)
+dan **Wrangler 4** — bundling `@cloudflare/playwright` gagal di Wrangler 3
+(`npx wrangler@latest deploy`). Tanpa binding Browser, scan menjawab pesan jelas
+(`NO_BROWSER_BINDING`) tanpa merusak UI.
 
 ---
 
 ## 0. Prasyarat
 
 - Node.js 18+ (20/22 direkomendasikan) di mesin Anda
-- Akun Cloudflare (plan gratis cukup)
+- Akun Cloudflare **plan Paid** untuk Browser Rendering (UI/API tetap jalan di Free)
 - Repo ini sudah di-clone: `git clone https://github.com/AsaveCore/asaveguard.git`
 
 ## 1. Build UI (wajib sebelum deploy)

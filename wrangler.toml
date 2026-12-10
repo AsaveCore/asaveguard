@@ -7,6 +7,25 @@
 name = "asaveguard"
 main = "worker/index.js"
 compatibility_date = "2025-11-01"
+# @cloudflare/playwright (Browser Rendering engine) requires nodejs_compat
+compatibility_flags = ["nodejs_compat"]
+
+# Cloudflare Browser Rendering — the REAL test engine (Phase 2). The Worker
+# drives a headless Chromium on Cloudflare's edge through @cloudflare/playwright:
+# element discovery, chaos clicks, security audit and live CCTV screenshots.
+# Requires the Workers Paid plan (Browser Rendering is unavailable on Free);
+# without it the engine degrades gracefully with a clear message in the UI.
+[browser]
+binding = "BROWSER"
+
+# ScanCoordinator — singleton Durable Object that owns the live run state
+# and fans out SSE events to every dashboard (see worker/scan-do.js).
+[durable_objects]
+bindings = [{ name = "SCAN_COORD", class_name = "ScanCoordinator" }]
+
+[[migrations]]
+tag = "v1-scan-coordinator"
+new_sqlite_classes = ["ScanCoordinator"]
 
 # The built React UI (dist/) is served as static assets straight from
 # Cloudflare's edge; /api/* requests fall through to the Worker above.

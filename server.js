@@ -117,15 +117,17 @@ function isProtectedTargetServer(raw) {
     return false;
   }
   if (!host) return false;
-  /* exact full-hostname match only — the rest of pundify.tech (root domain
-     and sibling subdomains such as asavecore.pundify.tech) stays scannable */
-  const hosts = new Set(['asaveguard.pundify.tech']);
+  /* exact full-hostname match only — AsaveGuard's own hosts. Every other
+     *.workers.dev / *.pages.dev / *.vercel.app / *.netlify.app and the rest
+     of pundify.tech (root + sibling subdomains) stays scannable. */
+  const hosts = new Set([
+    'asaveguard.pundify.tech',
+    'asaveguard.orcap180.workers.dev' // the app's own Workers deployment
+  ]);
   if (process.env.PUBLIC_ORIGIN) {
     try { hosts.add(new URL(String(process.env.PUBLIC_ORIGIN)).hostname); } catch { /* ignore */ }
   }
-  if (hosts.has(host)) return true;
-  if (host === 'asaveguard.workers.dev' || host.endsWith('.asaveguard.workers.dev')) return true;
-  return false;
+  return hosts.has(host);
 }
 
 async function isDevAccount(sess) {
