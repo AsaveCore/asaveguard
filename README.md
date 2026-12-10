@@ -23,10 +23,10 @@ The app ships with a public marketing landing page, a bilingual UI (EN/ID), OAut
 | Plan | Who | Runs |
 | --- | --- | --- |
 | `trial` | Anonymous device (before sign-in) and new accounts | **3 free runs** (`TRIAL_RUNS` env), counted per device cookie / per account, enforced server-side on `POST /api/start` |
-| `vip` | Emails in the VIP list — `payshermann12@gmail.com`, `payshermann26@gmail.com`, `pay.shermann.ps@gmail.com`, `orcap180@gmail.com` (table `public.vip_emails` ∪ `VIP_EMAILS` env) | **Free forever, unlimited** — auto-promoted at OAuth login |
+| `vip` | Emails in the VIP list — private, not listed here (table `public.vip_emails` ∪ `VIP_EMAILS` env / `server.js` defaults) | **Free forever, unlimited** — auto-promoted at OAuth login |
 | `paid` | Accounts activated after payment (SQL: `update public.app_users set plan='paid' where email=…`) | Unlimited |
 
-When the trial is exhausted, `POST /api/start` answers `402 TRIAL_EXHAUSTED` and the dashboard opens a **paywall modal** (sign in / upgrade). The **Upgrade modal** lists the perks, shows the VIP emails and records the upgrade request in the `payments` table (`POST /api/billing/request`). `GET /api/trial` returns the current plan/counter for the UI badge (`Trial · 1/3`, `VIP`, `PRO`).
+When the trial is exhausted, `POST /api/start` answers `402 TRIAL_EXHAUSTED` and the dashboard opens a **paywall modal** (sign in / upgrade). The **Upgrade modal** lists the perks and records the upgrade request in the `payments` table (`POST /api/billing/request`). `GET /api/trial` returns the current plan/counter for the UI badge (`Trial · 1/3`, `VIP`, `PRO`).
 
 **Authentication** — two modes, same behavior from the UI's point of view:
 

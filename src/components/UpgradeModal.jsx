@@ -2,16 +2,11 @@ import React, { useEffect, useState } from 'react';
 import { XIcon, CheckIcon, SparklesIcon } from './icons.jsx';
 import { useI18n } from '../lib/i18n.jsx';
 
-/* VIP emails — kept in one place here AND in server defaults + the
-   vip_emails SQL table; the server is the source of truth for enforcement. */
-export const VIP_EMAILS = [
-  'payshermann12@gmail.com',
-  'payshermann26@gmail.com',
-  'pay.shermann.ps@gmail.com',
-  'orcap180@gmail.com'
-];
+/* NOTE: the VIP email list is intentionally NOT shipped to the client
+   (hidden per owner request). Enforcement lives server-side only —
+   server.js VIP_EMAILS defaults + the vip_emails SQL table.
 
-/* Upgrade / payment modal — opened from the paywall and the trial badge.
+   Upgrade / payment modal — opened from the paywall and the trial badge.
    The actual payment method is confirmed offline with the admin; this modal
    records the request server-side (POST /api/billing/request → payments). */
 export default function UpgradeModal({ open, onClose }) {
@@ -102,20 +97,7 @@ export default function UpgradeModal({ open, onClose }) {
             </ul>
           </div>
 
-          {/* VIP emails */}
-          <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3">
-            <p className="text-[12px] font-bold text-emerald-700 dark:text-emerald-300">{t('upgrade.vipNote')}</p>
-            <ul className="mt-1.5 space-y-0.5">
-              {VIP_EMAILS.map((e) => (
-                <li key={e} className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400">
-                  ✦ {e}
-                </li>
-              ))}
-            </ul>
-            <p className="mt-1.5 text-[11px] text-emerald-700/80 dark:text-emerald-400/80">
-              {t('trial.plan.vip')} — login pakai email ini lewat Google/GitHub.
-            </p>
-          </div>
+          {/* VIP emails — hidden per owner request (list lives server-side only) */}
 
           {/* payment */}
           <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 dark:border-white/10 dark:bg-white/[0.03]">
