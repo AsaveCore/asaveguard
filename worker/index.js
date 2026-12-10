@@ -14,7 +14,7 @@
 /*    POST /api/stop             aborts the running scan                */
 /*    POST /api/explain-report   rule-based plain-language summary      */
 /*    GET  /api/dev-report       Dev Mode technical report (scan DO)    */
-/*    GET  /api/report.pdf       placeholder (PDF report is Node-only)  */
+/*    GET  /api/report.pdf       PDF report of the last run (worker/pdf.js) */
 /*    POST /api/billing/request  upgrade request → payments table        */
 /*    GET  /api/billing/request   pending upgrade request (modal reopen) */
 /*    POST /api/assistant        local knowledge-base assistant EN/ID   */
@@ -45,6 +45,9 @@
 /* Security Compliance Shield — shared forbidden-target list (the same
    module the dashboard pre-check uses, so frontend & backend never drift). */
 import { findForbiddenTarget } from '../src/lib/blocked-targets.js';
+
+/* PDF report builder for GET /api/report.pdf — pure JS, base-14 fonts. */
+import { buildPdfReport, pdfFilename } from './pdf.js';
 
 /* Scan engine + SSE coordinator — the class MUST be exported from this
    entry module for wrangler to register the Durable Object binding. */
@@ -370,6 +373,119 @@ async function insertScanAudit(sb, rec) {
     }
     return false;
   }
+}
+
+/* -------------------------------------------------------------------- */
+/*  Device-quota KV fallback — used while migration v4 is not applied    */
+/*  (claim_device_quota RPC missing OR service_role privileges missing). */
+/*  Same semantics as the RPC, stored in the KV namespace:               */
+/*    devq:dev:<device_id>  → device record (first account wins)         */
+/*    devq:user:<username>  → { quota, device_id, status }               */
+/*  KV is eventually consistent (≤60s across isolates) — acceptable for  */
+/*  a per-device anti-abuse grant; the DB path above stays authoritative */
+/*  the moment the migration is applied.                                 */
+/* -------------------------------------------------------------------- */
+
+const DEVQ_DEV_KEY = (id) => `devq:dev:${id}`;
+const DEVQ_USER_KEY = (u) => `devq:user:${u}`;
+
+async function kvClaimDeviceQuota(st, { username, userId, email, deviceId, deviceType, ip, ua, freeQuota, isVip }) {
+  const nowMs = Date.now();
+  const mail = String(email || '').toLowerCase();
+  const devKey = DEVQ_DEV_KEY(deviceId);
+  let dev = null;
+  try {
+    dev = JSON.parse((await st.get(devKey)) || 'null');
+  } catch {
+    dev = null;
+  }
+  let newDevice = false;
+  if (!dev || typeof dev !== 'object') {
+    newDevice = true;
+    dev = { first_user_id: userId, first_email: mail, first_seen: nowMs, claims: 0 };
+  }
+  dev.claims = (dev.claims || 0) + 1;
+  dev.last_seen = nowMs;
+  dev.last_user_id = userId;
+  dev.last_email = mail;
+  dev.device_type = deviceType || 'computer';
+  if (ip) dev.ip = String(ip).slice(0, 60);
+  if (ua) dev.ua = String(ua).slice(0, 300);
+  await st.put(devKey, JSON.stringify(dev));
+
+  const userKey = DEVQ_USER_KEY(username);
+  let q = null;
+  try {
+    q = JSON.parse((await st.get(userKey)) || 'null');
+  } catch {
+    q = null;
+  }
+
+  /* VIP/dev: record the device for statistics, never touch the quota */
+  if (isVip) {
+    return {
+      status: 'ok',
+      quota: q && Number.isFinite(q.quota) ? q.quota : 0,
+      device_bound: false,
+      unlimited: true,
+      new_device: newDevice,
+      message: 'Akun VIP/dev — unlimited, bebas perangkat'
+    };
+  }
+
+  /* device is new OR belongs to this account → grant/keep the free quota */
+  const owned = !dev.first_user_id || dev.first_user_id === userId;
+  if (owned) {
+    const quota = Math.max(q && Number.isFinite(q.quota) ? q.quota : 0, freeQuota);
+    await st.put(userKey, JSON.stringify({ quota, device_id: deviceId, status: 'active', granted_at: (q && q.granted_at) || nowMs, updated_at: nowMs }));
+    return {
+      status: 'ok',
+      quota,
+      device_bound: false,
+      unlimited: false,
+      new_device: newDevice,
+      message: newDevice ? 'Perangkat baru didaftarkan — kuota gratis diberikan' : 'Perangkat milik akun ini — kuota tetap'
+    };
+  }
+
+  /* device already used by ANOTHER account → zero + deny (anti-abuse) */
+  await st.put(userKey, JSON.stringify({ quota: 0, device_id: deviceId, status: 'denied', granted_at: null, updated_at: nowMs }));
+  return {
+    status: 'denied',
+    quota: 0,
+    device_bound: true,
+    unlimited: false,
+    new_device: newDevice,
+    message: 'Perangkat ini sudah pernah dipakai akun lain — kuota gratis dinonaktifkan untuk akun ini di perangkat ini.'
+  };
+}
+
+/* read path (trialInfo): mirror of the get_device_quota RPC on KV */
+async function kvDeviceQuotaRead(st, username) {
+  try {
+    const q = JSON.parse((await st.get(DEVQ_USER_KEY(username))) || 'null');
+    if (q && Number.isFinite(q.quota)) return { quota: q.quota, denied: String(q.status) === 'denied' };
+  } catch {
+    /* ignore — fall back to the plain trial counter */
+  }
+  return null;
+}
+
+/* debit path (/api/start): mirror of the consume_device_run RPC on KV */
+async function kvDebitDeviceRun(st, username) {
+  try {
+    const userKey = DEVQ_USER_KEY(username);
+    const q = JSON.parse((await st.get(userKey)) || 'null');
+    if (q && Number.isFinite(q.quota)) {
+      q.quota = Math.max(0, q.quota - 1);
+      q.updated_at = Date.now();
+      await st.put(userKey, JSON.stringify(q));
+      return true;
+    }
+  } catch {
+    /* ignore */
+  }
+  return false;
 }
 
 /* create-or-update an OAuth account by email (VIP promo included) → row.
@@ -735,7 +851,9 @@ async function trialInfo(request, env, cfg, st) {
         deviceQuota = { quota: parseInt(row.quota, 10), denied: String(row.status) === 'denied' };
       }
     } catch {
-      /* migration v4 not applied yet → keep the KV counter behaviour */
+      /* migration v4 not applied yet → read the KV fallback quota written
+         by /api/claim-free-quota (same semantics, KV storage) */
+      deviceQuota = await kvDeviceQuotaRead(st, session.u);
     }
   }
   let trialLimit = cfg.TRIAL_RUNS;
@@ -1205,7 +1323,12 @@ async function handleApi(request, env, cfg, st, path, ctx) {
           /* v6 migration not applied yet → KV counter fallback below */
         }
       }
-      if (!debited) await st.put(ti.counterKey, String(ti.info.runsUsed + 1));
+      if (!debited) {
+        /* debit the KV device-quota grant first (claim KV fallback), then
+           fall back to the plain per-user trial counter */
+        const kvDebited = await kvDebitDeviceRun(st, startSession.u).catch(() => false);
+        if (!kvDebited) await st.put(ti.counterKey, String(ti.info.runsUsed + 1));
+      }
     }
 
     log('ok', `Scan started for ${guardUrl} (${scanMode}) — engine: Browser Rendering.`);
@@ -1234,7 +1357,27 @@ async function handleApi(request, env, cfg, st, path, ctx) {
   }
 
   if (path === '/api/report.pdf' && method === 'GET') {
-    return errResp('No test results yet — the PDF report is generated by the Node.js edition after a real test run.', 404);
+    /* the live report JSON lives in the ScanCoordinator DO (st.lastReport);
+       it is rendered server-side into a real PDF (worker/pdf.js). */
+    try {
+      const doRes = await scanStub(env).fetch(new URL(request.url).origin + '/api/report');
+      if (!doRes.ok) {
+        return errResp('No test results yet — run a test first, then export the PDF report.', 404);
+      }
+      const report = await doRes.json();
+      const bytes = buildPdfReport(report);
+      const fname = pdfFilename(report);
+      return new Response(bytes, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': `attachment; filename="${fname}"; filename*=UTF-8''${encodeURIComponent(fname)}`,
+          'Cache-Control': 'no-store'
+        }
+      });
+    } catch (e) {
+      return errResp(`PDF export failed: ${String(e && e.message ? e.message : e).slice(0, 140)}`, 500);
+    }
   }
 
   /* ---- billing: upgrade request (Pro Bulanan / Pro Tahunan) ----
@@ -1762,25 +1905,69 @@ async function handleApi(request, env, cfg, st, path, ctx) {
         allow
       );
     } catch (e) {
-      /* RPC missing → migration v4 not applied yet; VIP/dev still pass */
+      /* RPC missing (PGRST202 — migration v4 not applied) or service_role
+         privileges missing (42501) → KV fallback with the SAME semantics:
+         the device binds to the first account that claims it, accounts on
+         a device owned by someone else get denied, VIP/dev are exempt.
+         The DB path above stays authoritative once the migration lands. */
       const msg = e && e.message ? e.message : String(e);
-      log('warn', `claim-quota RPC failed: ${msg}`);
-      if (isVipOrDev) {
+      log('warn', `claim-quota RPC failed → KV fallback: ${msg}`);
+      try {
+        const row = await kvClaimDeviceQuota(st, {
+          username: session.u,
+          userId: user.id,
+          email: String(user.email || clientEmail || '').toLowerCase(),
+          deviceId,
+          deviceType: devType,
+          ip,
+          ua,
+          freeQuota: cfg.FREE_DEVICE_QUOTA,
+          isVip: isVipOrDev
+        });
+        const denied = String(row.status) === 'denied';
+        if (row.new_device || denied) {
+          await appendActLog(
+            st,
+            session.u,
+            denied ? 'device.denied' : 'device.claim',
+            `${devType === 'android' ? 'Android' : 'Komputer'} · fp:${deviceId.slice(0, 8)}`
+          );
+        }
+        log(denied ? 'warn' : 'ok', `Device quota (KV fallback) ${row.status} for ${session.u} (${devType})`);
         return json(
-          { ok: true, status: 'ok', unlimited: true, dev: true, message: 'VIP/dev account — device quota bypassed.' },
+          {
+            ok: !denied,
+            status: row.status,
+            quota: Number.isFinite(parseInt(row.quota, 10)) ? parseInt(row.quota, 10) : null,
+            device_bound: Boolean(row.device_bound),
+            unlimited: Boolean(row.unlimited),
+            new_device: Boolean(row.new_device),
+            message: row.message || null,
+            dev: isVipOrDev,
+            fallback: 'kv'
+          },
           200,
           allow
         );
+      } catch (e2) {
+        log('warn', `claim-quota KV fallback failed: ${e2 && e2.message ? e2.message : e2}`);
+        if (isVipOrDev) {
+          return json(
+            { ok: true, status: 'ok', unlimited: true, dev: true, message: 'VIP/dev account — device quota bypassed.' },
+            200,
+            allow
+          );
+        }
+        return json(
+          {
+            error: 'Device quota service unavailable — run docs/supabase-migration-v4-device-quota.sql in Supabase.',
+            detail: String(e2 && e2.message ? e2.message : e2).slice(0, 200),
+            status: 'unavailable'
+          },
+          503,
+          allow
+        );
       }
-      return json(
-        {
-          error: 'Device quota service unavailable — run docs/supabase-migration-v4-device-quota.sql in Supabase.',
-          detail: msg.slice(0, 200),
-          status: 'unavailable'
-        },
-        503,
-        allow
-      );
     }
   }
 
