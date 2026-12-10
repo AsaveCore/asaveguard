@@ -1,7 +1,15 @@
 -- ============================================================================
---  AsaveGuard — migration v3: dukungan akun untuk Cloudflare Workers (REST)
+--  AsaveGuard — migration v3.1: dukungan akun untuk Cloudflare Workers (REST)
 --  Jalankan di Supabase Dashboard → SQL Editor, SETELAH supabase-schema.sql
 --  (dan supabase-migration-v2.sql bila ada).
+--
+--  v3.1: PERBAIKAN BUG — versi v3 lama gagal dengan SQLSTATE 42702
+--  ("column reference \"email\" is ambiguous"). Penyebabnya: kolom
+--  `returns table (id uuid, username text, email text, …)` menjadi
+--  variabel PL/pgSQL sehingga bentrok dengan kolom app_users yang sama
+--  namanya. Solusinya: semua referensi kolom kini memakai alias tabel
+--  (u.email, au.id, …). Jalankan ulang file ini untuk memperbaiki fungsi
+--  yang sudah terpasang.
 --
 --  Apa yang ditambahkan:
 --    public.upsert_oauth_user(p_email, p_name) — satu panggilan RPC dari
@@ -44,19 +52,19 @@ begin
   base := regexp_replace(split_part(mail, '@', 1), '[^A-Za-z0-9._-]', '', 'g');
   base := left(coalesce(nullif(base, ''), 'user'), 24);
 
-  select * into v_user from public.app_users where lower(email) = mail limit 1;
+  select * into v_user from public.app_users u where lower(u.email) = mail limit 1;
   if found then
     -- akun sudah ada → perbarui nama tampilan + waktu login terakhir
-    update public.app_users
-       set display_name  = coalesce(p_name, display_name),
+    update public.app_users as au
+       set display_name  = coalesce(p_name, au.display_name),
            last_login_at = now()
-     where id = v_user.id
+     where au.id = v_user.id
     returning * into v_user;
   else
     -- akun baru → username unik: base, base-2, base-3, …
     uname := base;
     for i in 2 .. 200 loop
-      exit when not exists (select 1 from public.app_users where username = uname);
+      exit when not exists (select 1 from public.app_users au where au.username = uname);
       uname := left(base || '-' || i::text, 32);
     end loop;
     insert into public.app_users (username, email, display_name, plan)
@@ -67,7 +75,7 @@ begin
   -- promo VIP bila email terdaftar di public.vip_emails (idempoten)
   perform public.apply_vip_by_email(v_user.id, mail);
 
-  select * into v_user from public.app_users where id = v_user.id;
+  select * into v_user from public.app_users au where au.id = v_user.id;
   return query select v_user.id, v_user.username, v_user.email, v_user.plan, v_user.runs_used;
 end $$;
 

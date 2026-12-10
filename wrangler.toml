@@ -14,6 +14,11 @@ compatibility_date = "2025-11-01"
 directory = "./dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"   # /login & /app serve index.html
+# WAJIB: tanpa ini, request NAVIGASI (klik link) ke /api/auth/google|github
+# dilayani index.html oleh asset layer (SPA fallback) TANPA menjalankan
+# Worker — tombol OAuth jadi gagal diam-diam dan gate /app bisa dilewati.
+# Worker tetap melayani aset statis lewat env.ASSETS.fetch di entry point.
+run_worker_first = true
 
 [vars]
 TRIAL_RUNS = "6"
@@ -59,13 +64,18 @@ SUPABASE_URL = "https://crtensjlncqxvpyjhoma.supabase.co"
 #   npx wrangler secret put SESSION_SECRET   (random 32+ chars)
 # Defaults when unset: admin / asaveguard (change before going public!)
 #
-# OAuth sign-in via Google & GitHub (optional — see DEPLOY-CLOUDFLARE.md §5):
+# OAuth sign-in via Google & GitHub — DUA CARA OTOMATIS:
+#  1) BRIDGE (default, tanpa secrets): selama SUPABASE_URL + secret
+#     SUPABASE_SERVICE_KEY terpasang, tombol Google/GitHub aktif dan
+#     memakai OAuth client yang sudah didaftarkan di Supabase Auth
+#     (dashboard → Authentication → Providers) via PKCE. Tanpa langkah
+#     baru di Google Cloud Console / GitHub OAuth App.
+#  2) DIRECT (opsional — lihat DEPLOY-CLOUDFLARE.md §5): set 4 secrets
+#     ini dan Worker bicara langsung ke provider. Syarat: redirect URI
+#     <PUBLIC_ORIGIN>/api/auth/google|github/callback WAJIB didaftarkan
+#     di Google Cloud Console / GitHub OAuth App.
 #   npx wrangler secret put GOOGLE_CLIENT_ID
 #   npx wrangler secret put GOOGLE_CLIENT_SECRET
 #   npx wrangler secret put GITHUB_CLIENT_ID
 #   npx wrangler secret put GITHUB_CLIENT_SECRET
-# Whitelist these redirect URIs in each provider console (MUST equal
-# PUBLIC_ORIGIN above — use the public domain, never localhost):
-#   https://asaveguard.pundify.tech/api/auth/google/callback
-#   https://asaveguard.pundify.tech/api/auth/github/callback
 # ----------------------------------------------------------------

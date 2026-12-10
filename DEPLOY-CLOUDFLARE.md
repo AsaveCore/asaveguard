@@ -53,10 +53,30 @@ npx wrangler secret put SESSION_SECRET   # string acak 32+ karakter (mis. dari: 
 Kalau dilewati, dipakai default `admin / asaveguard` — **wajib diganti** sebelum
 dibagikan ke publik.
 
-## 5. (Opsional) Aktifkan login via Google & GitHub (OAuth)
+## 5. Login via Google & GitHub (OAuth)
 
-Tanpa langkah ini tombol "Lanjut dengan Google/GitHub" hanya menampilkan petunjuk
-setup dan login tetap bisa lewat username/password. Untuk mengaktifkannya:
+Ada **dua cara** mengaktifkan tombol "Lanjut dengan Google/GitHub", dan keduanya
+bisa dipakai bersamaan — Worker memilih jalur terbaik secara otomatis:
+
+**Cara 1 — Supabase bridge (default, paling mudah, tanpa secrets tambahan)**
+
+Selama `SUPABASE_URL` tercantum di `wrangler.toml` dan secret
+`SUPABASE_SERVICE_KEY` sudah di-set, tombol OAuth langsung aktif. Worker
+meminjam OAuth client yang **sudah** didaftarkan di Supabase
+(dashboard → **Authentication → Providers**) lewat alur PKCE:
+
+```bash
+npx wrangler secret put SUPABASE_SERVICE_KEY
+npx wrangler deploy
+```
+
+Tidak perlu menambahkan redirect URI baru di Google Cloud Console maupun di
+GitHub OAuth App — callback tetap `https://<project-ref>.supabase.co/auth/v1/callback`
+seperti saat mengonfigurasi Supabase. Satu-satunya syarat: domain aplikasi
+(harus persis dengan `PUBLIC_ORIGIN`) tercantum di daftar
+**Authentication → URL Configuration → Redirect URLs** di Supabase.
+
+**Cara 2 — OAuth client sendiri (direct, opsional)**
 
 > **PENTING — jangan pernah pakai `localhost` untuk deployment publik.**
 > Redirect URI yang didaftarkan di Google/GitHub dan `redirect_uri` yang dikirim
@@ -212,7 +232,7 @@ harus mengembalikan 1 baris; kalau emailnya terdaftar di `vip_emails`, kolom
 | AI Summary (mesin aturan lokal) | Aktif (terpanggil setelah run) |
 | **Start Test (engine Playwright)** | **Placeholder — pesan jelas muncul di UI** |
 | Screenshot / Live Browser / PDF report | Menunggu engine (fase 2) |
-| OAuth Google/GitHub | **Aktif** — set 4 secrets (`*_CLIENT_ID` / `*_CLIENT_SECRET`) lalu deploy ulang, lihat §5 |
+| OAuth Google/GitHub | **Aktif otomatis via Supabase bridge** (secret `SUPABASE_SERVICE_KEY` + `SUPABASE_URL`); atau direct dengan 4 secrets (`*_CLIENT_ID` / `*_CLIENT_SECRET`), lihat §5 |
 | **Login gate — tanpa akses anonim** | **Aktif** — semua `/api/*` (kecuali permukaan login: `/api/trial`, `/api/auth/*`, `/api/login`, `/api/logout`) menjawab 401 tanpa sesi, dan `/app` redirect ke `/login`. Tidak ada mode trial anonim. |
 | Native App (.apk via Appium) | Belum (modul Node.js) |
 

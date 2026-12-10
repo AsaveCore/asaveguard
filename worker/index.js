@@ -18,7 +18,8 @@
 /*    POST /api/assistant        local knowledge-base assistant EN/ID   */
 /*    GET  /api/mobile/devices   Appium probe (not available here)      */
 /*    POST /api/mobile/app       native module placeholder              */
-/*    GET  /api/auth/google|github  → OAuth sign-in (wrangler secrets)   */
+/*    GET  /api/auth/google|github     → OAuth sign-in                   */
+/*        (direct: wrangler secrets · or via the Supabase OAuth bridge)  */
 /*                                                                      */
 /*  Sessions are stateless HMAC tokens (no KV required); trial counters */
 /*  use Workers KV when the optional KV binding is configured, and fall */
@@ -204,10 +205,68 @@ async function verifyLoginSb(sb, username, password) {
   return Array.isArray(rows) && rows.length ? rows[0] : null;
 }
 
-/* create-or-update an OAuth account by email (VIP promo inside the DB) → row */
+/* PostgREST table helper — for operations that do not fit a stored RPC */
+async function sbRest(sb, path, { method = 'GET', body = null } = {}) {
+  const res = await fetch(`${sb.url}/rest/v1/${path}`, {
+    method,
+    headers: {
+      apikey: sb.key,
+      Authorization: `Bearer ${sb.key}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      Prefer: 'return=representation'
+    },
+    body: body === null ? undefined : JSON.stringify(body)
+  });
+  if (!res.ok) {
+    const detail = (await res.text().catch(() => '')).slice(0, 160);
+    throw new Error(`Supabase REST ${method} /${path.split('?')[0]} → HTTP ${res.status} ${detail}`);
+  }
+  const text = (await res.text().catch(() => '')).trim();
+  return text ? JSON.parse(text) : [];
+}
+
+/* create-or-update an OAuth account by email (VIP promo included) → row.
+   Implemented over PostgREST instead of the upsert_oauth_user() RPC — the
+   migration-v3 function declares `returns table (email text, …)` whose
+   out-parameters collide with the app_users columns (SQLSTATE 42702,
+   ambiguous reference). The REST path below does the same job: lookup by
+   e-mail, unique username on first sight (base, base-2, base-3 …) and VIP
+   promotion when the address is listed in public.vip_emails. */
 async function upsertOauthUserSb(sb, email, name) {
-  const rows = await sbRpc(sb, 'upsert_oauth_user', { p_email: email, p_name: name || null });
-  return Array.isArray(rows) && rows.length ? rows[0] : null;
+  const mail = String(email || '').toLowerCase().trim();
+  if (!mail || !mail.includes('@')) throw new Error('invalid email');
+  const existing = await sbRest(sb, `app_users?select=id,username,email,plan,runs_used&email=eq.${encodeURIComponent(mail)}`);
+  let user = Array.isArray(existing) && existing.length ? existing[0] : null;
+  if (user) {
+    const patch = { last_login_at: new Date().toISOString() };
+    if (name) patch.display_name = name;
+    const updated = await sbRest(sb, `app_users?id=eq.${user.id}`, { method: 'PATCH', body: patch });
+    if (Array.isArray(updated) && updated[0]) user = updated[0];
+  } else {
+    const base = (mail.split('@')[0] || 'user').replace(/[^A-Za-z0-9._-]/g, '').slice(0, 24) || 'user';
+    let username = base;
+    for (let n = 2; n <= 200; n++) {
+      const clash = await sbRest(sb, `app_users?select=username&username=eq.${encodeURIComponent(username)}`);
+      if (!Array.isArray(clash) || !clash.length) break;
+      username = `${base}-${n}`.slice(0, 32);
+    }
+    const ins = await sbRest(sb, 'app_users', {
+      method: 'POST',
+      body: { username, email: mail, display_name: name || null, plan: 'trial' }
+    });
+    user = Array.isArray(ins) ? ins[0] : ins;
+    if (!user || !user.id) throw new Error('insert app_users returned no row');
+  }
+  if (user.plan !== 'vip') {
+    const vip = await sbRest(sb, `vip_emails?select=email&email=eq.${encodeURIComponent(mail)}`);
+    if (Array.isArray(vip) && vip.length) {
+      const upd = await sbRest(sb, `app_users?id=eq.${user.id}`, { method: 'PATCH', body: { plan: 'vip' } });
+      if (Array.isArray(upd) && upd[0]) user = upd[0];
+      else user.plan = 'vip';
+    }
+  }
+  return user;
 }
 
 /* -------------------------------------------------------------------- */
@@ -231,6 +290,12 @@ function store(env) {
 /* -------------------------------------------------------------------- */
 
 const oauthEnabled = (cfg, k) => Boolean(cfg.OAUTH[k].id && cfg.OAUTH[k].secret);
+
+/* OAuth via the Supabase bridge — borrows the provider clients registered in
+   the Supabase Auth dashboard (Auth → Providers), available whenever the
+   Supabase account store is configured, so the buttons work even without
+   the direct *_CLIENT_ID / *_CLIENT_SECRET secrets. */
+const oauthBridgeReady = (cfg) => Boolean(cfg.SUPABASE);
 
 /* Public origin for OAuth redirect URIs — reverse-proxy aware.
    Priority: PUBLIC_ORIGIN var → x-forwarded-host/proto headers (set by the
@@ -345,8 +410,8 @@ async function trialInfo(request, env, cfg, st) {
       trialLimit: cfg.TRIAL_RUNS,
       remaining,
       providers: {
-        google: oauthEnabled(cfg, 'google'),
-        github: oauthEnabled(cfg, 'github')
+        google: oauthEnabled(cfg, 'google') || oauthBridgeReady(cfg),
+        github: oauthEnabled(cfg, 'github') || oauthBridgeReady(cfg)
       },
       engine: 'workers-phase1'
     },
@@ -563,7 +628,7 @@ async function handleApi(request, env, cfg, st, path) {
      login (/api/login), logout and the OAuth round-trips. Everything else
      answers 401 until a valid session cookie is presented. */
   const PUBLIC_API = new Set(['/api/trial', '/api/auth/check', '/api/login', '/api/logout']);
-  const isOAuthRoundTrip = path.startsWith('/api/auth/google') || path.startsWith('/api/auth/github');
+  const isOAuthRoundTrip = path.startsWith('/api/auth/');
   if (!PUBLIC_API.has(path) && !isOAuthRoundTrip) {
     const gateSession = await getSession(request, cfg);
     if (!gateSession) return errResp('Sign in required — the app has no anonymous access.', 401);
@@ -709,89 +774,170 @@ async function handleApi(request, env, cfg, st, path) {
     return json({ ok: true });
   }
 
-  /* ---- OAuth 2.0 — Google & GitHub (client values via `wrangler secret put`) ---- */
-  const oauthMatch = method === 'GET' && path.match(/^\/api\/auth\/(google|github)(\/callback)?$/);
+  /* ---- OAuth 2.0 — Google & GitHub, dua jalur otomatis ----
+     • direct — Worker berkomunikasi langsung dengan provider (butuh 4
+       secrets wrangler: GOOGLE/GITHUB_CLIENT_ID + *_CLIENT_SECRET).
+     • bridge — bila kredensial direct belum di-set tetapi Supabase
+       terkonfigurasi, Worker meminjam OAuth client yang sudah terdaftar di
+       Supabase Auth (dashboard → Authentication → Providers) lewat PKCE:
+         1. GET /api/auth/<k>          → 302 ke Supabase /auth/v1/authorize
+            (code_challenge + redirect_to = <pub>/api/auth/callback/<k>)
+         2. Supabase menjalankan putaran provider, lalu 302 ?code=… balik
+            ke /api/auth/callback/<k>
+         3. Worker menukar code+verifier ke /auth/v1/token
+            (grant_type=pkce), membaca /auth/v1/user, lalu menerbitkan
+            session cookie miliknya seperti biasa.                            */
+  const oauthMatch = method === 'GET' && path.match(/^\/api\/auth\/(?:callback\/)?(google|github)(\/callback)?$/);
   if (oauthMatch) {
     const k = oauthMatch[1];
     const prov = cfg.OAUTH[k];
     const pub = publicOrigin(request, url, cfg);
+    const isDirectCallback = oauthMatch[2] === '/callback';
+    const isCallback = Boolean(oauthMatch[2]) || path.includes('/api/auth/callback/');
     const redirect = (dest, cookies) =>
       new Response(null, {
         status: 302,
         headers: [['Location', dest], ...cookies.map((c) => ['Set-Cookie', c])]
       });
-    if (!oauthEnabled(cfg, k)) {
-      /* client not configured yet → bounce back to /login with the hint */
+    const clearState = `${OAUTH_STATE_COOKIE}=; Path=/; Max-Age=0; SameSite=Lax; Secure; HttpOnly`;
+    const oauthFail = (why) => {
+      log('warn', `${k} oauth failed: ${why}`);
+      return redirect(`${pub}/login?oauth_error=1`, [clearState]);
+    };
+
+    if (!isCallback) {
+      /* ---- step 1 — start: direct authorize, or the Supabase bridge ---- */
+      if (oauthEnabled(cfg, k)) {
+        const state = randomHex(16);
+        const q = new URLSearchParams({
+          client_id: prov.id,
+          redirect_uri: `${pub}/api/auth/${k}/callback`,
+          scope: prov.scope,
+          state,
+          response_type: 'code'
+        });
+        if (k === 'google') q.set('prompt', 'select_account');
+        return redirect(prov.authUrl + '?' + q.toString(), [
+          `${OAUTH_STATE_COOKIE}=${k}.${state}; Path=/; Max-Age=${OAUTH_STATE_TTL_S}; SameSite=Lax; Secure; HttpOnly`
+        ]);
+      }
+      if (oauthBridgeReady(cfg)) {
+        /* Supabase bridge — PKCE: verifier stays in the state cookie. The
+           GoTrue `state` echoed back at the callback is captured from the
+           authorize redirect so the CSRF binding is end-to-end. */
+        const verifier = randomHex(32);
+        const challenge = b64url(await crypto.subtle.digest('SHA-256', enc.encode(verifier)));
+        let csrf = randomHex(16);
+        const authorize =
+          `${cfg.SUPABASE.url}/auth/v1/authorize?provider=${k}` +
+          `&redirect_to=${encodeURIComponent(`${pub}/api/auth/callback/${k}`)}` +
+          `&code_challenge=${challenge}&code_challenge_method=S256`;
+        let target = authorize;
+        try {
+          const probe = await fetch(authorize, { redirect: 'manual' });
+          const loc = probe.headers.get('Location');
+          if (probe.status >= 300 && probe.status < 400 && loc) {
+            target = loc;
+            const gt = new URL(loc).searchParams.get('state');
+            if (gt) csrf = gt;
+          }
+        } catch {
+          /* probe gagal — pakai URL authorize apa adanya (tetap aman via PKCE) */
+        }
+        return redirect(target, [
+          `${OAUTH_STATE_COOKIE}=${k}.${csrf}.${verifier}; Path=/; Max-Age=${OAUTH_STATE_TTL_S}; SameSite=Lax; Secure; HttpOnly`
+        ]);
+      }
+      /* client belum dikonfigurasi dan bridge tidak tersedia → hint login */
       return redirect(`${pub}/login?oauth_error=1`, []);
     }
-    if (!oauthMatch[2]) {
-      /* step 1 — send the browser to the provider's authorize page */
-      const state = randomHex(16);
-      const q = new URLSearchParams({
-        client_id: prov.id,
-        redirect_uri: `${pub}/api/auth/${k}/callback`,
-        scope: prov.scope,
-        state,
-        response_type: 'code'
-      });
-      if (k === 'google') q.set('prompt', 'select_account');
-      return redirect(prov.authUrl + '?' + q.toString(), [
-        `${OAUTH_STATE_COOKIE}=${k}.${state}; Path=/; Max-Age=${OAUTH_STATE_TTL_S}; SameSite=Lax; Secure; HttpOnly`
-      ]);
-    }
-    /* step 2 — callback: CSRF check, token exchange, user info, session */
-    const clearState = `${OAUTH_STATE_COOKIE}=; Path=/; Max-Age=0; SameSite=Lax; Secure; HttpOnly`;
+
+    /* ---- step 2 — callback: CSRF check, token exchange, user info, session ---- */
+    if (isDirectCallback && !oauthEnabled(cfg, k)) return oauthFail('provider client not configured');
+    if (!isDirectCallback && !oauthBridgeReady(cfg)) return oauthFail('Supabase bridge not configured');
+
     const cookies = parseCookies(request);
     const code = url.searchParams.get('code') || '';
-    const state = url.searchParams.get('state') || '';
-    if (!code || cookies[OAUTH_STATE_COOKIE] !== `${k}.${state}`) {
-      return redirect(`${pub}/login?oauth_error=1`, [clearState]);
-    }
+    const stateQ = url.searchParams.get('state') || '';
+    const providerErr = url.searchParams.get('error_description') || url.searchParams.get('error') || '';
+    if (providerErr) return oauthFail(providerErr.slice(0, 200));
+    if (!code) return oauthFail('no authorization code');
+
+    let email = null;
+    let name = null;
     try {
-      const tokRes = await fetch(prov.tokenUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-        body: new URLSearchParams({
-          client_id: prov.id,
-          client_secret: prov.secret,
-          code,
-          grant_type: 'authorization_code',
-          redirect_uri: `${pub}/api/auth/${k}/callback`
-        })
-      });
-      const tok = await tokRes.json();
-      if (!tok.access_token) throw new Error(tok.error_description || tok.error || 'no access_token from provider');
-      const apiHeaders = { Authorization: `Bearer ${tok.access_token}`, Accept: 'application/json', 'User-Agent': 'AsaveGuard-QA-Tester' };
-      let email = null;
-      let name = null;
-      if (k === 'google') {
-        const ui = await (await fetch(prov.userUrl, { headers: apiHeaders })).json();
-        if (!ui.email) throw new Error('Google account has no email');
-        email = ui.email;
-        name = ui.name || null;
-      } else {
-        const ui = await (await fetch(prov.userUrl, { headers: apiHeaders })).json();
-        name = ui.name || ui.login || null;
-        if (ui.email) {
+      if (isDirectCallback) {
+        const raw = cookies[OAUTH_STATE_COOKIE] || '';
+        if (raw !== `${k}.${stateQ}`) return oauthFail('invalid state — CSRF check failed');
+        const tokRes = await fetch(prov.tokenUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+          body: new URLSearchParams({
+            client_id: prov.id,
+            client_secret: prov.secret,
+            code,
+            grant_type: 'authorization_code',
+            redirect_uri: `${pub}/api/auth/${k}/callback`
+          })
+        });
+        const tok = await tokRes.json();
+        if (!tok.access_token) throw new Error(tok.error_description || tok.error || 'no access_token from provider');
+        const apiHeaders = { Authorization: `Bearer ${tok.access_token}`, Accept: 'application/json', 'User-Agent': 'AsaveGuard-QA-Tester' };
+        if (k === 'google') {
+          const ui = await (await fetch(prov.userUrl, { headers: apiHeaders })).json();
+          if (!ui.email) throw new Error('Google account has no email');
           email = ui.email;
+          name = ui.name || null;
         } else {
-          const em = await (await fetch(prov.emailsUrl, { headers: apiHeaders })).json();
-          const primary = Array.isArray(em) && (em.find((x) => x.primary && x.verified) || em[0]);
-          if (!primary || !primary.email) throw new Error('GitHub account has no verified email');
-          email = primary.email;
+          const ui = await (await fetch(prov.userUrl, { headers: apiHeaders })).json();
+          name = ui.name || ui.login || null;
+          if (ui.email) {
+            email = ui.email;
+          } else {
+            const em = await (await fetch(prov.emailsUrl, { headers: apiHeaders })).json();
+            const primary = Array.isArray(em) && (em.find((x) => x.primary && x.verified) || em[0]);
+            if (!primary || !primary.email) throw new Error('GitHub account has no verified email');
+            email = primary.email;
+          }
         }
+      } else {
+        /* bridge callback — PKCE exchange against Supabase, then /auth/v1/user */
+        const raw = cookies[OAUTH_STATE_COOKIE] || '';
+        const parts = raw.split('.');
+        if (parts.length !== 3 || parts[0] !== k || !parts[2]) {
+          return oauthFail('invalid state cookie — start again from the login page');
+        }
+        if (stateQ && parts[1] && stateQ !== parts[1]) {
+          return oauthFail('state mismatch — CSRF check failed');
+        }
+        const tokRes = await fetch(`${cfg.SUPABASE.url}/auth/v1/token?grant_type=pkce`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            apikey: cfg.SUPABASE.key
+          },
+          body: JSON.stringify({ auth_code: code, code_verifier: parts[2] })
+        });
+        const tok = await tokRes.json().catch(() => ({}));
+        if (!tokRes.ok || !tok.access_token) {
+          throw new Error(tok.error_description || tok.error || `token exchange HTTP ${tokRes.status}`);
+        }
+        const uiRes = await fetch(`${cfg.SUPABASE.url}/auth/v1/user`, {
+          headers: { Authorization: `Bearer ${tok.access_token}`, Accept: 'application/json', apikey: cfg.SUPABASE.key }
+        });
+        const ui = await uiRes.json().catch(() => ({}));
+        if (!uiRes.ok || !ui.email) throw new Error(ui.msg || ui.error_description || 'Supabase user has no email');
+        const meta = ui.user_metadata || {};
+        email = ui.email;
+        name = meta.name || meta.full_name || meta.user_name || meta.preferred_username || null;
       }
+
       /* account registry: Supabase app_users when configured (persistent,
-         VIP promo via apply_vip_by_email inside the DB), else the
-         KV/memory fallback below */
+         VIP promo), else the KV/memory fallback below */
       let user = null;
       if (cfg.SUPABASE) {
-        try {
-          user = await upsertOauthUserSb(cfg.SUPABASE, email, name);
-        } catch (e) {
-          log('warn', `oauth db upsert failed: ${e && e.message ? e.message : e}`);
-          return redirect(`${pub}/login?oauth_error=1`, [clearState]);
-        }
+        user = await upsertOauthUserSb(cfg.SUPABASE, email, name);
       } else {
         user = await upsertOauthUser(st, cfg, { email, name });
       }
@@ -800,8 +946,7 @@ async function handleApi(request, env, cfg, st, path) {
       log('ok', `Signed in via ${k}: ${email} (${user.plan})`);
       return redirect(`${pub}/app`, [cookieHeader(SESSION_COOKIE, token, SESSION_TTL), clearState]);
     } catch (e) {
-      log('warn', `${k} oauth failed: ${e && e.message ? e.message : e}`);
-      return redirect(`${pub}/login?oauth_error=1`, [clearState]);
+      return oauthFail(e && e.message ? e.message : e);
     }
   }
 
