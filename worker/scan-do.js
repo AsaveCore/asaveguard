@@ -79,6 +79,82 @@ const moduleShortUrl = (u) => {
   }
 };
 
+/* ------------------------------------------------------------------ */
+/*  Safe response-headers reader — shared by BOTH engines               */
+/*                                                                      */
+/*  resp.headers is not always the same type:                           */
+/*    • fetch() Response       → a Headers instance (forEach/entries)   */
+/*    • Playwright/Puppeteer   → headers() METHOD returning a plain obj */
+/*    • mocks / other runtimes → any object-ish shape                   */
+/*                                                                      */
+/*  NEVER call (resp.headers || []).entries() directly: a plain object  */
+/*  has no .entries(), which crashed scans with                         */
+/*  "Scan failed: … .entries is not a function or its return value is   */
+/*   not iterable".                                                     */
+/* ------------------------------------------------------------------ */
+
+/* Normalize any headers shape into a plain lowercase-keyed object. */
+function headersToObj(headers) {
+  try {
+    if (!headers) return {};
+    /* Headers instance (fetch Response) — has forEach() per the WHATWG
+       spec. Read via entries() when available, forEach() as fallback. */
+    if (typeof headers.forEach === 'function') {
+      try {
+        return Object.fromEntries([...headers.entries()]);
+      } catch {
+        const obj = {};
+        headers.forEach((v, k) => {
+          const key = String(k).toLowerCase();
+          obj[key] = obj[key] ? `${obj[key]}, ${v}` : String(v);
+        });
+        return obj;
+      }
+    }
+    /* Iterable of [key, value] pairs without forEach() (rare). */
+    if (typeof headers.entries === 'function') {
+      return Object.fromEntries([...headers.entries()]);
+    }
+    /* Plain object (Playwright headers(), mocks) — lower-case the keys so
+       security-header lookups always match regardless of source casing. */
+    if (typeof headers === 'object') {
+      const obj = {};
+      for (const [k, v] of Object.entries(headers)) {
+        if (v === null || v === undefined) continue;
+        obj[String(k).toLowerCase()] = Array.isArray(v) ? v.join(', ') : String(v);
+      }
+      return obj;
+    }
+  } catch { /* header reading must never break a scan */ }
+  return {};
+}
+
+/* resp.headers → plain object, whatever the engine returned. */
+function respHeadersObj(resp) {
+  if (!resp) return {};
+  let h = resp.headers;
+  /* Playwright/Puppeteer expose headers as a METHOD returning an object */
+  if (typeof h === 'function') {
+    try { h = h.call(resp); } catch { return {}; }
+  }
+  return headersToObj(h);
+}
+
+/* All Set-Cookie values of a response — safe across engines/runtimes. */
+function respSetCookies(resp, headersObj) {
+  const out = [];
+  try {
+    /* Real Headers instances (Workers/undici) expose getSetCookie() */
+    if (resp && resp.headers && typeof resp.headers.getSetCookie === 'function') {
+      out.push(...resp.headers.getSetCookie());
+    }
+  } catch { /* ignore */ }
+  if (!out.length && headersObj && headersObj['set-cookie']) {
+    out.push(...String(headersObj['set-cookie']).split(/,(?=[^;]+?=)/));
+  }
+  return out.filter(Boolean);
+}
+
 function toBase64(u8) {
   let s = '';
   const CH = 0x8000;
@@ -276,7 +352,10 @@ export async function runScan(env, h, opts) {
     }
     mainAudit.url = page.url();
     mainAudit.status = resp ? resp.status() : 0;
-    mainAudit.headers = resp ? Object.fromEntries([...(resp.headers() || []).entries()]) : null;
+    /* Safe header read — resp.headers() is a METHOD on Playwright responses
+       returning a plain object; the old (resp.headers() || []).entries()
+       crashed every real scan. */
+    mainAudit.headers = resp ? respHeadersObj(resp) : null;
     stats.pages += 1;
 
     /* console + page errors observed during this visit */
@@ -739,8 +818,10 @@ export async function runLiteScan(env, h, opts, reason) {
 
   const finalUrl = resp.url || target;
   const status = resp.status;
-  const headers = Object.fromEntries([...(resp.headers || [])]);
-  const hdrGet = (n) => headers[n.toLowerCase()] ?? headers[n] ?? null;
+  /* Safe header read — works for a fetch Headers instance AND a plain
+     object; never (resp.headers || []).entries() (crashes on plain obj). */
+  const headersObj = respHeadersObj(resp);
+  const hdrGet = (n) => headersObj[String(n).toLowerCase()] ?? null;
   const https = String(finalUrl).startsWith('https:');
   h.log('ok', `Main page: HTTP ${status} — ${Math.round(elapsedMs)} ms — ${(ct.split(';')[0] || 'unknown type')}`);
   h.activity({ step: 'scanning', label: 'Auditing response, headers & HTML…', url: finalUrl, progress: 30, ts: now() });
@@ -769,11 +850,8 @@ export async function runLiteScan(env, h, opts, reason) {
     pushIssue('warning', 'sec-header', 'Referrer-Policy not set', 'Full referrer URLs can leak paths & query strings to third parties. Add `Referrer-Policy: strict-origin-when-cross-origin`.', finalUrl);
   }
 
-  /* cookie flags (Set-Cookie at HTTP level) */
-  const setCookies = [];
-  try {
-    headers['set-cookie'] && setCookies.push(...String(headers['set-cookie']).split(/,(?=[^;]+?=)/));
-  } catch { /* ignore */ }
+  /* cookie flags (Set-Cookie at HTTP level — safe across engines) */
+  const setCookies = respSetCookies(resp, headersObj);
   for (const sc of setCookies.slice(0, 6)) {
     const name = (sc.split('=')[0] || '').trim();
     if (!name) continue;
