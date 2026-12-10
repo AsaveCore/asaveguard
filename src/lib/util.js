@@ -56,10 +56,13 @@ export function normalizeUrlInput(raw) {
   }
 }
 
-/* Protected targets — AsaveGuard itself (its own domain, any *.pundify.tech
-   host, the workers.dev app host). Client-side pre-check so regular users
-   get an instant warning; the Worker /api/start enforces it server-side
-   (DEV accounts bypass there). */
+/* Protected targets — AsaveGuard itself only. Exact full-hostname match:
+   the app's own production host, the host actually serving the page
+   (window.location.hostname), and the workers.dev app host. The rest of
+   pundify.tech — the root domain and sibling subdomains such as
+   asavecore.pundify.tech — is NOT protected and stays scannable.
+   Client-side pre-check so regular users get an instant warning; the
+   Worker /api/start enforces it server-side (DEV accounts bypass there). */
 export function isProtectedTarget(raw) {
   const t = String(raw || '').trim().toLowerCase();
   if (!t) return false;
@@ -71,7 +74,14 @@ export function isProtectedTarget(raw) {
   }
   if (!host) return false;
   if (host === 'asaveguard.pundify.tech') return true;
-  if (host === 'pundify.tech' || host.endsWith('.pundify.tech')) return true;
+  /* this app itself, wherever it is served from — exact hostname only.
+     In local dev the app runs on localhost and localhost targets stay
+     scannable, so loopback self-hosts are exempt here. */
+  const selfHost =
+    typeof window !== 'undefined' && window.location ? String(window.location.hostname || '') : '';
+  if (selfHost && selfHost !== 'localhost' && selfHost !== '127.0.0.1' && host === selfHost) {
+    return true;
+  }
   if (host === 'asaveguard.workers.dev' || host.endsWith('.asaveguard.workers.dev')) return true;
   return false;
 }

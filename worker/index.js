@@ -414,8 +414,12 @@ async function appendActLog(st, username, action, detail = null) {
   }
 }
 
-/* Protected targets — the AsaveGuard app itself. Regular accounts get a
-   hard block + warning; DEV accounts bypass the guard. */
+/* Protected targets — the AsaveGuard app itself (exact full-hostname match:
+   the production host, the host serving this request, PUBLIC_ORIGIN, and
+   the workers.dev app host). The rest of pundify.tech — the root domain
+   and sibling subdomains such as asavecore.pundify.tech — is NOT protected
+   and stays scannable. Regular accounts get a hard block + warning; DEV
+   accounts bypass the guard. */
 function isProtectedTarget(cfg, request, raw) {
   const t = String(raw || '').trim().toLowerCase();
   if (!t) return false;
@@ -432,7 +436,6 @@ function isProtectedTarget(cfg, request, raw) {
     try { hosts.add(new URL(cfg.PUBLIC_ORIGIN).hostname); } catch { /* ignore */ }
   }
   if (hosts.has(host)) return true;
-  if (host === 'pundify.tech' || host.endsWith('.pundify.tech')) return true;
   if (host === 'asaveguard.workers.dev' || host.endsWith('.asaveguard.workers.dev')) return true;
   return false;
 }

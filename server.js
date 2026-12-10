@@ -117,12 +117,13 @@ function isProtectedTargetServer(raw) {
     return false;
   }
   if (!host) return false;
+  /* exact full-hostname match only — the rest of pundify.tech (root domain
+     and sibling subdomains such as asavecore.pundify.tech) stays scannable */
   const hosts = new Set(['asaveguard.pundify.tech']);
   if (process.env.PUBLIC_ORIGIN) {
     try { hosts.add(new URL(String(process.env.PUBLIC_ORIGIN)).hostname); } catch { /* ignore */ }
   }
   if (hosts.has(host)) return true;
-  if (host === 'pundify.tech' || host.endsWith('.pundify.tech')) return true;
   if (host === 'asaveguard.workers.dev' || host.endsWith('.asaveguard.workers.dev')) return true;
   return false;
 }
