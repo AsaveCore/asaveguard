@@ -22,6 +22,10 @@ run_worker_first = true
 
 [vars]
 TRIAL_RUNS = "6"
+# Free runs granted ONCE per physical device (FingerprintJS device_id,
+# Supabase RPC claim_device_quota — see docs/supabase-migration-v4-device-quota.sql).
+# Accounts listed in public.vip_emails (dev/VIP) are exempt — unlimited.
+DEVICE_FREE_QUOTA = "10"
 # Public origin used for OAuth redirect URIs and post-login redirects.
 # MUST match the domain users actually visit — never localhost — otherwise
 # Google/GitHub send the browser back to the wrong host after sign-in.

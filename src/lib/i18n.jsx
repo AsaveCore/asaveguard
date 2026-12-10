@@ -83,6 +83,11 @@ const EN = {
   'login.oauthError': 'Sign-in with the provider failed — please try again.',
   'login.backHome': '← Back to home',
 
+  /* device fingerprinting / free-quota guard */
+  'device.deniedTitle': 'Device already in use by another account',
+  'device.deniedMsg':
+    'This device has already claimed the free quota with a different account, so it is disabled for this account here. Sign in with the original account, or upgrade for unlimited runs.',
+
   /* trial / paywall / billing */
   'trial.badge.anon': 'Free trial',
   'trial.badge.user': 'Trial',
@@ -219,6 +224,8 @@ const EN = {
   'hist.act.scan.blocked': 'Blocked — protected target',
   'hist.act.avatar.update': 'Avatar photo updated',
   'hist.act.billing.request': 'Upgrade requested',
+  'hist.act.device.claim': 'Device registered — free quota granted',
+  'hist.act.device.denied': 'Free quota denied — device used by another account',
   'hist.act.unknown': 'Activity',
   'vp.both': 'Both',
   'vp.desktop': 'Desktop',
@@ -426,6 +433,11 @@ const ID = {
   'login.oauthError': 'Masuk lewat provider gagal — silakan coba lagi.',
   'login.backHome': '← Kembali ke halaman utama',
 
+  /* device fingerprinting / penjaga kuota gratis */
+  'device.deniedTitle': 'Perangkat sudah dipakai akun lain',
+  'device.deniedMsg':
+    'Perangkat ini sudah pernah mengklaim kuota gratis dengan akun berbeda, sehingga kuota gratis dinonaktifkan untuk akun ini di perangkat ini. Masuk dengan akun asli perangkat ini, atau upgrade untuk kuota tanpa batas.',
+
   'trial.badge.anon': 'Trial gratis',
   'trial.badge.user': 'Trial',
   'trial.left': 'sisa {n} run gratis',
@@ -559,6 +571,8 @@ const ID = {
   'hist.act.scan.blocked': 'Diblokir — target terlarang',
   'hist.act.avatar.update': 'Foto avatar diperbarui',
   'hist.act.billing.request': 'Permintaan upgrade',
+  'hist.act.device.claim': 'Perangkat didaftar — kuota gratis diberikan',
+  'hist.act.device.denied': 'Kuota gratis ditolak — perangkat dipakai akun lain',
   'hist.act.unknown': 'Aktivitas',
   'vp.both': 'Keduanya',
   'vp.desktop': 'Desktop',

@@ -18,7 +18,9 @@ const TONE = {
   'scan.start': 'sky',
   'scan.blocked': 'rose',
   'avatar.update': 'amber',
-  'billing.request': 'violet'
+  'billing.request': 'violet',
+  'device.claim': 'sky',
+  'device.denied': 'rose'
 };
 
 const DOT = {

@@ -55,6 +55,43 @@ const DEV_EMAILS_DEFAULT = VIP_EMAILS_DEFAULT;
 const AVATAR_RE = /^data:image\/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+\/=]+$/;
 const AVATAR_MAX_LEN = 200_000;
 
+/* Free-run quota granted ONCE per physical device (FingerprintJS device_id):
+   switching accounts on the same device can never mint a new free quota. */
+const DEVICE_ID_RE = /^[!-~]{8,200}$/; // printable ASCII, 8–200 chars
+
+/* Origins allowed to call the device-quota endpoint cross-origin (CORS).
+   Same-origin SPA requests never need it, but Android WebView builds and
+   local dev servers do — anything outside this list is refused. */
+const CORS_EXTRA_ORIGINS = new Set([
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  'http://localhost:4173',
+  'http://127.0.0.1:4173',
+  'http://localhost:3000'
+]);
+
+function corsOrigin(request, cfg) {
+  const origin = String(request.headers.get('Origin') || '').replace(/\/+$/, '');
+  if (!origin) return null; // same-origin / curl — no CORS headers needed
+  if (cfg.PUBLIC_ORIGIN && origin === String(cfg.PUBLIC_ORIGIN).replace(/\/+$/, '')) return origin;
+  try { if (origin === new URL(request.url).origin) return origin; } catch { /* ignore */ }
+  if (CORS_EXTRA_ORIGINS.has(origin)) return origin;
+  return null; // unknown origin → no CORS headers (browser will block)
+}
+
+const corsHeaders = (origin) => ({
+  'Access-Control-Allow-Origin': origin,
+  'Access-Control-Allow-Credentials': 'true',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+  'Access-Control-Max-Age': '600',
+  Vary: 'Origin'
+});
+
+/* device type from the raw User-Agent — binary per spec, the full UA is
+   stored server-side in registered_devices.user_agent for diagnostics */
+const deviceTypeFromUA = (ua) => (/android/i.test(String(ua || '')) ? 'android' : 'computer');
+
 /* -------------------------------------------------------------------- */
 /*  Small helpers                                                        */
 /* -------------------------------------------------------------------- */
@@ -67,7 +104,7 @@ const json = (data, status = 200, headers = {}) =>
     headers: { 'Content-Type': 'application/json; charset=utf-8', ...headers }
   });
 
-const errResp = (message, status = 500) => json({ error: message }, status);
+const errResp = (message, status = 500, headers = {}) => json({ error: message }, status, headers);
 
 function parseCookies(request) {
   const out = {};
@@ -137,6 +174,8 @@ function config(env) {
        secret (service_role). Absent → the worker keeps its local fallback. */
     SUPABASE: supabaseCfg(env),
     TRIAL_RUNS: Math.max(0, parseInt(env.TRIAL_RUNS || '6', 10) || 6),
+    /* free runs granted once per physical device (see user_quotas) */
+    FREE_DEVICE_QUOTA: Math.max(0, parseInt(env.DEVICE_FREE_QUOTA || '10', 10) || 10),
     /* Dev accounts: DEV_EMAILS var ∪ default owner list ∪ the primary
        "admin" account (DB or env) — only they may point a test at this
        app itself (hard block for all other accounts, with a warning). */
@@ -485,12 +524,35 @@ async function trialInfo(request, env, cfg, st) {
   }
 
   const counterKey = session ? `trial:user:${session.u}` : `trial:dev:${finalDevId}`;
-  const used = parseInt((await st.get(counterKey)) || '0', 10) || 0;
+  let used = parseInt((await st.get(counterKey)) || '0', 10) || 0;
 
   const authenticated = Boolean(session);
   const plan = session ? session.p : 'trial';
   const unlimited = authenticated && (plan === 'vip' || plan === 'paid');
-  const remaining = unlimited ? null : Math.max(0, cfg.TRIAL_RUNS - used);
+
+  /* Device-quota mode (Supabase + migration v4): the signed-in account's
+     remaining free runs come from user_quotas — granted once per physical
+     device, zeroed when the device was already used by another account.
+     Falls back to the KV counter while the migration is not applied yet
+     or the database is unreachable (fail-open to the old behaviour). */
+  let deviceQuota = null;
+  if (authenticated && !unlimited && cfg.SUPABASE) {
+    try {
+      const rows = await sbRpc(cfg.SUPABASE, 'get_device_quota', { p_username: session.u });
+      const row = Array.isArray(rows) && rows[0] ? rows[0] : null;
+      if (row && Number.isFinite(parseInt(row.quota, 10))) {
+        deviceQuota = { quota: parseInt(row.quota, 10), denied: String(row.status) === 'denied' };
+      }
+    } catch {
+      /* migration v4 not applied yet → keep the KV counter behaviour */
+    }
+  }
+  let trialLimit = cfg.TRIAL_RUNS;
+  if (deviceQuota) {
+    trialLimit = cfg.FREE_DEVICE_QUOTA;
+    used = Math.max(0, trialLimit - (deviceQuota.denied ? 0 : deviceQuota.quota));
+  }
+  const remaining = unlimited ? null : Math.max(0, trialLimit - used);
 
   return {
     info: {
@@ -501,8 +563,9 @@ async function trialInfo(request, env, cfg, st) {
       dev: authenticated ? isDevSession(cfg, session) : false,
       unlimited,
       runsUsed: used,
-      trialLimit: cfg.TRIAL_RUNS,
+      trialLimit,
       remaining,
+      deviceQuota: deviceQuota ? { active: true, denied: deviceQuota.denied } : null,
       providers: {
         google: oauthEnabled(cfg, 'google') || oauthBridgeReady(cfg),
         github: oauthEnabled(cfg, 'github') || oauthBridgeReady(cfg)
@@ -952,6 +1015,133 @@ async function handleApi(request, env, cfg, st, path) {
     return json({ logs: entries, retentionDays: ACT_RETENTION_DAYS, persistent: Boolean(st.persistent) });
   }
 
+  /* ---- device fingerprinting: claim the free quota ONCE per device ----
+     POST /api/claim-free-quota { user_id?, email?, device_id }
+     • device_id comes from FingerprintJS (frontend, localStorage backup)
+     • identity is resolved SERVER-SIDE from the session (username →
+       app_users) — client-supplied user_id/email are only cross-checked
+     • IP from CF-Connecting-IP, device type from the User-Agent
+     • Supabase RPC claim_device_quota enforces: one free quota per device;
+       device already used by another account → quota 0 + status 'denied'
+     • DEV/VIP accounts (vip_emails) are exempt — always ok/unlimited
+     • CORS enabled for known origins (site itself, WebView, dev servers) */
+  if (path === '/api/claim-free-quota' && method === 'POST') {
+    const cors = corsHeaders(corsOrigin(request, cfg));
+    const allow = Object.keys(cors).length ? cors : {};
+    const session = await getSession(request, cfg);
+    if (!session) {
+      return json({ error: 'Sign in required.', status: 'unauthorized' }, 401, allow);
+    }
+    if (!cfg.SUPABASE) {
+      return errResp('Account database is not configured — device quota unavailable.', 503, allow);
+    }
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {
+      /* invalid JSON */
+    }
+    const deviceId = String(body.device_id || '').trim();
+    if (!DEVICE_ID_RE.test(deviceId)) {
+      return errResp('device_id is required (8–200 printable ASCII characters).', 400, allow);
+    }
+
+    /* resolve the real account from the session — never trust the client */
+    let user = null;
+    try {
+      const rows = await sbRest(cfg.SUPABASE, `app_users?select=id,username,email,plan&username=eq.${encodeURIComponent(session.u)}`);
+      user = Array.isArray(rows) && rows[0] ? rows[0] : null;
+    } catch (e) {
+      log('warn', `claim-quota: account lookup failed: ${e && e.message ? e.message : e}`);
+      return errResp('Account database unreachable — try again shortly.', 503, allow);
+    }
+    if (!user || !user.id) return errResp('Account not found in the database.', 404, allow);
+
+    /* cross-check the client-supplied identity (diagnostics only) */
+    const clientEmail = String(body.email || '').trim().toLowerCase();
+    const clientUid = String(body.user_id || '').trim();
+    if (clientEmail && user.email && clientEmail !== String(user.email).toLowerCase()) {
+      log('warn', `claim-quota: email mismatch for ${session.u} (client: ${clientEmail})`);
+    }
+    if (clientUid && clientUid !== user.id) {
+      log('warn', `claim-quota: user_id mismatch for ${session.u}`);
+    }
+
+    const ip =
+      request.headers.get('CF-Connecting-IP') ||
+      String(request.headers.get('X-Forwarded-For') || '').split(',')[0].trim() ||
+      null;
+    const ua = String(request.headers.get('User-Agent') || '').slice(0, 300);
+    const devType = deviceTypeFromUA(ua);
+    const isVipOrDev =
+      user.plan === 'vip' ||
+      user.plan === 'paid' ||
+      isDevSession(cfg, session) ||
+      cfg.DEV.has(String(user.email || '').toLowerCase()) ||
+      cfg.DEV.has(String(session.u || '').toLowerCase());
+
+    try {
+      const res = await sbRpc(cfg.SUPABASE, 'claim_device_quota', {
+        p_user_id: user.id,
+        p_email: user.email || clientEmail,
+        p_device_id: deviceId,
+        p_device_type: devType,
+        p_ip_address: ip,
+        p_user_agent: ua,
+        p_free_quota: cfg.FREE_DEVICE_QUOTA
+      });
+      const row = Array.isArray(res) && res[0] ? res[0] : null;
+      if (!row) throw new Error('claim_device_quota returned no row');
+
+      const denied = String(row.status) === 'denied';
+      /* Riwayat: only memorable events — first registration of the device
+         and every denial (the full device_id is never written to the log). */
+      if (row.new_device || denied) {
+        await appendActLog(
+          st,
+          session.u,
+          denied ? 'device.denied' : 'device.claim',
+          `${devType === 'android' ? 'Android' : 'Komputer'} · fp:${deviceId.slice(0, 8)}`
+        );
+      }
+      log(denied ? 'warn' : 'ok', `Device quota ${row.status} for ${session.u} (${devType})`);
+      return json(
+        {
+          ok: !denied,
+          status: row.status,
+          quota: Number.isFinite(parseInt(row.quota, 10)) ? parseInt(row.quota, 10) : null,
+          device_bound: Boolean(row.device_bound),
+          unlimited: Boolean(row.unlimited),
+          new_device: Boolean(row.new_device),
+          message: row.message || null,
+          dev: isVipOrDev
+        },
+        200,
+        allow
+      );
+    } catch (e) {
+      /* RPC missing → migration v4 not applied yet; VIP/dev still pass */
+      const msg = e && e.message ? e.message : String(e);
+      log('warn', `claim-quota RPC failed: ${msg}`);
+      if (isVipOrDev) {
+        return json(
+          { ok: true, status: 'ok', unlimited: true, dev: true, message: 'VIP/dev account — device quota bypassed.' },
+          200,
+          allow
+        );
+      }
+      return json(
+        {
+          error: 'Device quota service unavailable — run docs/supabase-migration-v4-device-quota.sql in Supabase.',
+          detail: msg.slice(0, 160),
+          status: 'unavailable'
+        },
+        503,
+        allow
+      );
+    }
+  }
+
   /* ---- OAuth 2.0 — Google & GitHub, dua jalur otomatis ----
      • direct — Worker berkomunikasi langsung dengan provider (butuh 4
        secrets wrangler: GOOGLE/GITHUB_CLIENT_ID + *_CLIENT_SECRET).
@@ -1149,6 +1339,14 @@ export default {
     const { pathname } = u;
 
     if (request.method === 'OPTIONS') {
+      /* CORS preflight for the device-quota endpoint (WebView / dev origins) */
+      if (pathname === '/api/claim-free-quota') {
+        const origin = corsOrigin(request, cfg);
+        return new Response(null, {
+          status: 204,
+          headers: { Allow: 'POST, OPTIONS', ...(origin ? corsHeaders(origin) : {}) }
+        });
+      }
       return new Response(null, { status: 204, headers: { Allow: 'GET, POST, DELETE, OPTIONS' } });
     }
 

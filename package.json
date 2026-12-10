@@ -12,6 +12,7 @@
     "cf:deploy": "wrangler deploy"
   },
   "dependencies": {
+    "@fingerprintjs/fingerprintjs": "^4.6.2",
     "express": "^4.21.2",
     "mockttp": "^3.17.2",
     "pg": "^8.23.1",

@@ -13,6 +13,8 @@ import UpgradeModal from './components/UpgradeModal.jsx';
 import { fmtElapsed, normalizeUrlInput, isProtectedTarget } from './lib/util.js';
 import { useI18n } from './lib/i18n.jsx';
 import { navigate } from './lib/router.js';
+import { claimFreeQuota } from './lib/device.js';
+import { XIcon } from './components/icons.jsx';
 import logoAsav from './assets/logo-asav.png';
 import RiwayatPanel from './components/RiwayatPanel.jsx';
 
@@ -40,6 +42,9 @@ export default function App() {
   const [license, setLicense] = useState(null);
   const [paywallOpen, setPaywallOpen] = useState(false);
   const [upgradeOpen, setUpgradeOpen] = useState(false);
+  /* device fingerprinting: warning when the free quota was denied because
+     this device already claimed it with a different account */
+  const [deviceDenied, setDeviceDenied] = useState(false);
 
   const refreshLicense = useCallback(async () => {
     try {
@@ -65,6 +70,16 @@ export default function App() {
         }
         setMe({ username: j.username, plan: j.plan });
         setAuth('ok');
+        /* ---- device fingerprinting (automatic after sign-in) ----
+           Sends user_id / email / device_id to /api/claim-free-quota.
+           The Worker resolves the account server-side and binds the
+           device. 'denied' → this device already claimed the free quota
+           with another account → show the warning notification. */
+        claimFreeQuota({ email: j.email || null }).then((r) => {
+          if (!alive) return;
+          if (r && r.status === 'denied') setDeviceDenied(true);
+          else refreshLicense(); // quota granted → update the trial badge
+        });
       })
       .catch(() => alive && setAuth('ok'));
     refreshLicense();
@@ -379,6 +394,32 @@ export default function App() {
         <div className="absolute -right-48 top-1/4 h-[520px] w-[520px] rounded-full bg-amber-400/[0.06] blur-[140px] dark:bg-amber-500/[0.10]" />
         <div className="absolute bottom-0 left-1/3 h-[380px] w-[380px] rounded-full bg-indigo-400/[0.05] blur-[130px] dark:bg-indigo-500/[0.08]" />
       </div>
+
+      {/* ============ Device-quota warning (denied) ============ */}
+      {deviceDenied && (
+        <div
+          role="alert"
+          className="animate-fade-up fixed left-1/2 top-3 z-[60] flex w-[min(92vw,620px)] -translate-x-1/2 items-start gap-3 rounded-2xl bg-white px-4 py-3 shadow-glow-sm ring-1 ring-amber-500/40 dark:bg-zinc-900 dark:ring-amber-500/30"
+        >
+          <span aria-hidden="true" className="mt-0.5 text-[16px] leading-none">
+            ⚠
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="text-[13px] font-bold text-amber-600 dark:text-amber-400">{t('device.deniedTitle')}</p>
+            <p className="mt-0.5 text-[12px] font-medium leading-snug text-slate-600 dark:text-zinc-400">
+              {t('device.deniedMsg')}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDeviceDenied(false)}
+            aria-label={t('common.close')}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-white/10 dark:hover:text-zinc-200"
+          >
+            <XIcon className="h-4 w-4" />
+          </button>
+        </div>
+      )}
 
       {/* ============ Floating Unified Command Bar ============ */}
       <CommandBar
