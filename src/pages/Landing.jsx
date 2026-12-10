@@ -144,7 +144,8 @@ export default function Landing() {
   useEffect(() => {
     let alive = true;
     fetch('/api/auth/check')
-      .then((r) => alive && setSignedIn(r.ok))
+      .then((r) => r.json().catch(() => ({})))
+      .then((j) => alive && setSignedIn(Boolean(j && j.authenticated)))
       .catch(() => {});
     return () => {
       alive = false;

@@ -5,7 +5,7 @@
 /*  the dashboard API surface the SPA expects:                          */
 /*                                                                      */
 /*    GET  /api/trial            licensing + plan badge (anon or user)  */
-/*    GET  /api/auth/check       session check (200 / 401)              */
+/*    GET  /api/auth/check       session check (always 200)             */
 /*    POST /api/login            password sign-in (env credentials)     */
 /*    POST /api/logout           clears the session cookie              */
 /*    GET  /api/events           SSE stream: state snapshot + logs      */
@@ -481,8 +481,9 @@ async function handleApi(request, env, cfg, st, path) {
   }
 
   if (path === '/api/auth/check' && method === 'GET') {
+    /* 200 even when anonymous — avoids the browser console 401 noise */
     const session = await getSession(request, cfg);
-    if (!session) return json({ authenticated: false }, 401);
+    if (!session) return json({ authenticated: false });
     return json({ authenticated: true, username: session.u, plan: session.p });
   }
 

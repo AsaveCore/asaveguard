@@ -54,18 +54,15 @@ export default function App() {
   useEffect(() => {
     let alive = true;
     fetch('/api/auth/check')
-      .then((r) => {
-        if (!alive) return undefined;
-        /* the free trial is bound to an account — no session → login first */
-        if (!r.ok) {
-          navigate('/login');
-          return undefined;
-        }
-        return r.json();
-      })
+      .then((r) => r.json().catch(() => ({})))
       .then((j) => {
-        if (!alive || !j) return;
-        setMe(j && j.authenticated ? { username: j.username, plan: j.plan } : null);
+        if (!alive) return;
+        /* the free trial is bound to an account — no session → login first */
+        if (!j || !j.authenticated) {
+          navigate('/login');
+          return;
+        }
+        setMe({ username: j.username, plan: j.plan });
         setAuth('ok');
       })
       .catch(() => alive && setAuth('ok'));

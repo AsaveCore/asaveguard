@@ -43,10 +43,11 @@ export default function Login() {
 
   useEffect(() => {
     userRef.current?.focus();
-    /* already signed in? go straight to the dashboard */
+    /* already signed in? go straight to the dashboard (endpoint is 200 even when anonymous) */
     fetch('/api/auth/check')
-      .then((r) => {
-        if (r.ok) navigate('/app');
+      .then((r) => r.json().catch(() => ({})))
+      .then((j) => {
+        if (j && j.authenticated) navigate('/app');
       })
       .catch(() => {});
     /* which OAuth providers are configured? */
@@ -258,15 +259,6 @@ export default function Login() {
               </p>
             )}
           </div>
-
-          {/* free trial — sign in first so the 6 runs bind to the account */}
-          <button
-            type="button"
-            onClick={() => document.getElementById('login-user')?.focus()}
-            className="mt-4 flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 text-[12.5px] font-bold text-emerald-600 transition-all hover:bg-emerald-500/20 active:scale-[0.98] dark:text-emerald-400"
-          >
-            ✦ {t('login.trial')}
-          </button>
 
         </div>
 

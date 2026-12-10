@@ -376,7 +376,8 @@ app.post('/api/logout', async (req, res) => {
 
 app.get('/api/auth/check', async (req, res) => {
   const sess = await isValidSession(extractToken(req));
-  if (!sess) return res.status(401).json({ authenticated: false });
+  /* 200 even when anonymous — avoids the browser console 401 noise */
+  if (!sess) return res.json({ authenticated: false });
   res.json({ authenticated: true, username: sess.username, plan: sess.plan || 'trial' });
 });
 
