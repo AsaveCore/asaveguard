@@ -1,5 +1,6 @@
 import React from 'react';
 import { CursorIcon, ShieldIcon, WarnIcon, OctagonIcon } from './icons.jsx';
+import { useI18n } from '../lib/i18n.jsx';
 
 /* ------------------------------------------------------------------ */
 /*  4 KPI stat cards — colored top accent bar + big monospace number   */
@@ -17,7 +18,7 @@ const WAVES = {
 const CARDS = [
   {
     key: 'pages',
-    label: 'Pages Checked',
+    labelKey: 'kpi.pages',
     Icon: CursorIcon,
     bar: 'from-sky-400 to-blue-500',
     num: 'text-sky-600 dark:text-sky-400',
@@ -26,7 +27,7 @@ const CARDS = [
   },
   {
     key: 'pass',
-    label: 'Passed',
+    labelKey: 'kpi.pass',
     Icon: ShieldIcon,
     bar: 'from-emerald-400 to-emerald-600',
     num: 'text-emerald-600 dark:text-emerald-400',
@@ -34,7 +35,7 @@ const CARDS = [
   },
   {
     key: 'warn',
-    label: 'Warnings',
+    labelKey: 'kpi.warn',
     Icon: WarnIcon,
     bar: 'from-amber-400 to-orange-500',
     num: 'text-amber-600 dark:text-amber-400',
@@ -42,7 +43,7 @@ const CARDS = [
   },
   {
     key: 'error',
-    label: 'Critical Errors',
+    labelKey: 'kpi.error',
     Icon: OctagonIcon,
     bar: 'from-rose-400 to-rose-600',
     num: 'text-rose-600 dark:text-rose-400',
@@ -64,8 +65,9 @@ function Sparkline({ path, className }) {
 }
 
 export default function KpiCards({ stats, pulse }) {
+  const { t } = useI18n();
   return (
-    <section aria-label="Results summary" className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+    <section aria-label={t('kpi.pass')} className="grid grid-cols-2 gap-3 xl:grid-cols-4">
       {CARDS.map((c, i) => (
         <div
           key={c.key}
@@ -85,7 +87,7 @@ export default function KpiCards({ stats, pulse }) {
           </div>
           <div className="mt-1.5 flex items-center gap-1.5">
             <span className="truncate text-[10.5px] font-bold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
-              {c.label}
+              {t(c.labelKey)}
             </span>
             {pulse && c.key === 'pages' && (
               <span className="h-1.5 w-1.5 shrink-0 animate-pulse-dot rounded-full bg-sky-500" />

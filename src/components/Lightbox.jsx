@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { XIcon, CopyIcon, CheckIcon } from './icons.jsx';
 import { TYPE_LABEL, fmtClock, copyText } from '../lib/util.js';
+import { useI18n } from '../lib/i18n.jsx';
 
 /* ------------------------------------------------------------------ */
 /*  Screenshot preview modal — always dark for maximum contrast.       */
@@ -8,6 +9,7 @@ import { TYPE_LABEL, fmtClock, copyText } from '../lib/util.js';
 
 export default function Lightbox({ issue, onClose }) {
   const [copied, setCopied] = useState(false);
+  const { t } = useI18n();
 
   useEffect(() => {
     const onKey = (e) => e.key === 'Escape' && onClose();
@@ -44,7 +46,7 @@ export default function Lightbox({ issue, onClose }) {
                 issue.severity === 'critical' ? 'bg-rose-500/15 text-rose-400' : 'bg-amber-500/15 text-amber-400'
               }`}
             >
-              {issue.severity === 'critical' ? 'Critical' : 'Warning'}
+              {issue.severity === 'critical' ? t('bug.critical') : t('bug.warning')}
             </span>
             <span className="truncate text-[13px] font-semibold text-zinc-100">{issue.title}</span>
           </div>
@@ -66,7 +68,7 @@ export default function Lightbox({ issue, onClose }) {
             />
           ) : (
             <div className="flex h-40 items-center justify-center text-sm text-zinc-500">
-              No screenshot available for this issue
+              {t('lb.noShot')}
             </div>
           )}
         </div>
@@ -98,7 +100,7 @@ export default function Lightbox({ issue, onClose }) {
             }`}
           >
             {copied ? <CheckIcon className="h-4 w-4" /> : <CopyIcon className="h-4 w-4" />}
-            {copied ? 'Fix prompt copied!' : 'Copy AI Fix Prompt'}
+            {copied ? t('bug.copied') : t('bug.copyPrompt')}
           </button>
         </footer>
       </div>

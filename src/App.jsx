@@ -7,7 +7,13 @@ import KpiCards from './components/KpiCards.jsx';
 import AiSummaryCard from './components/AiSummaryCard.jsx';
 import BugInspector from './components/BugInspector.jsx';
 import Lightbox from './components/Lightbox.jsx';
+import AssistantChat from './components/AssistantChat.jsx';
+import PaywallModal from './components/PaywallModal.jsx';
+import UpgradeModal from './components/UpgradeModal.jsx';
 import { fmtElapsed, normalizeUrlInput } from './lib/util.js';
+import { useI18n } from './lib/i18n.jsx';
+import { navigate } from './lib/router.js';
+import logoAsav from './assets/logo-asav.png';
 
 const ZERO_STATS = { pages: 0, pass: 0, warn: 0, error: 0, clicks: 0 };
 
@@ -21,6 +27,67 @@ function loadLS(key, fallback) {
 }
 
 export default function App() {
+  const { t } = useI18n();
+
+  /* ---------------- auth gate ---------------- */
+  // The dashboard renders for a valid session OR for an anonymous visitor
+  // burning the free trial (3 runs, enforced server-side on /api/start).
+  // The server still protects non-trial API endpoints, so this gate is a
+  // UX layer on top of real server-side enforcement.
+  const [auth, setAuth] = useState('checking'); // checking | ok
+  const [me, setMe] = useState(null); // { username, plan } | null when anonymous
+  /* licensing info from GET /api/trial (works for anonymous + signed-in) */
+  const [license, setLicense] = useState(null);
+  const [paywallOpen, setPaywallOpen] = useState(false);
+  const [upgradeOpen, setUpgradeOpen] = useState(false);
+
+  const refreshLicense = useCallback(async () => {
+    try {
+      const r = await fetch('/api/trial');
+      const j = await r.json();
+      setLicense(j);
+      setMe(j.authenticated ? { username: j.username, plan: j.plan } : null);
+    } catch {
+      /* offline — keep whatever we had */
+    }
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    fetch('/api/auth/check')
+      .then((r) => {
+        if (!alive) return;
+        /* 200 = signed in, 401 = anonymous free trial — both enter the app */
+        if (r.ok) return r.json();
+        return { authenticated: false };
+      })
+      .then((j) => {
+        if (!alive) return;
+        setMe(j && j.authenticated ? { username: j.username, plan: j.plan } : null);
+        setAuth('ok');
+      })
+      .catch(() => alive && setAuth('ok'));
+    refreshLicense();
+    return () => {
+      alive = false;
+    };
+  }, [refreshLicense]);
+
+  const doLogout = useCallback(async () => {
+    try {
+      await fetch('/api/logout', { method: 'POST' });
+    } catch {
+      /* cookie is cleared client-side below regardless */
+    }
+    try {
+      localStorage.removeItem('qa-auth-token');
+      localStorage.removeItem('qa-auth-user');
+    } catch {
+      /* private mode */
+    }
+    navigate('/login');
+  }, []);
+
   /* ---------------- theme ---------------- */
   // Default is LIGHT mode. Key is qa-theme-v2 so the new default also applies
   // to browsers that still hold a preference saved under the old key;
@@ -58,6 +125,8 @@ export default function App() {
   /* ---- additive plugin state (Modules 1-3) ---- */
   const [nativeCfg, setNativeCfg] = useState(() => loadLS('qa-native', { appPath: null, appFile: null, appId: '', deviceUdid: '', platform: 'android' }));
   const [chaosExtras, setChaosExtras] = useState(() => loadLS('qa-chaos-extras', { canaryCycle: true, faults: 'off', offline: false }));
+  /* ---- security scan options (Security mode) ---- */
+  const [secOpts, setSecOpts] = useState(() => loadLS('qa-sec-opts', { enabled: true, activeProbes: true, fileProbe: true, urlProbe: true }));
 
   useEffect(() => localStorage.setItem('qa-url', JSON.stringify(url)), [url]);
   useEffect(() => localStorage.setItem('qa-mode', JSON.stringify(mode)), [mode]);
@@ -66,6 +135,7 @@ export default function App() {
   useEffect(() => localStorage.setItem('qa-headed', JSON.stringify(headed)), [headed]);
   useEffect(() => localStorage.setItem('qa-native', JSON.stringify(nativeCfg)), [nativeCfg]);
   useEffect(() => localStorage.setItem('qa-chaos-extras', JSON.stringify(chaosExtras)), [chaosExtras]);
+  useEffect(() => localStorage.setItem('qa-sec-opts', JSON.stringify(secOpts)), [secOpts]);
 
   const removeFromHistory = (h) =>
     setHistory((prev) => {
@@ -188,11 +258,11 @@ export default function App() {
     const isNative = viewportMode === 'native';
     const normalized = normalizeUrlInput(url);
     if (!isNative && !normalized) {
-      setError('Invalid URL. Example: localhost:3000 or https://app.com');
+      setError(t('bar.errInvalidUrl'));
       return;
     }
     if (isNative && !nativeCfg.appPath && !nativeCfg.appId) {
-      setError('Upload an .apk/.ipa file (or enter the app package id) in the App & Device panel first.');
+      setError(t('bar.errNativeMissing'));
       return;
     }
     const targetLabel = isNative ? `app://${nativeCfg.appId || nativeCfg.appFile}` : normalized;
@@ -225,6 +295,7 @@ export default function App() {
           /* ---- additive options ---- */
           targetType: isNative ? 'native' : 'web',
           chaosExtras,
+          securityScan: { ...secOpts, enabled: mode === 'security' || secOpts.enabled },
           browserProxy: loadLS('qa-browser-proxy', '') || null,
           native: isNative
             ? {
@@ -237,17 +308,31 @@ export default function App() {
         })
       });
       if (!res.ok) {
+        if (res.status === 401) {
+          doLogout();
+          return;
+        }
+        if (res.status === 402) {
+          /* free trial exhausted → paywall */
+          const data = await res.json().catch(() => ({}));
+          setPaywallOpen(true);
+          setLicense((prev) => ({ ...(prev || {}), runsUsed: data.used, remaining: 0 }));
+          setStatus('idle');
+          return;
+        }
         const data = await res.json().catch(() => ({}));
         setError(data.error || 'Failed to start the test');
         setStatus('idle');
         return;
       }
+      /* a run consumes one trial credit → refresh the badge */
+      refreshLicense();
       if (!isNative) pushHistory(normalized);
     } catch {
-      setError('Server not responding — check the terminal (npm start)');
+      setError(t('login.errServer'));
       setStatus('idle');
     }
-  }, [url, mode, viewportMode, credentials, headed, nativeCfg, chaosExtras]);
+  }, [url, mode, viewportMode, credentials, headed, nativeCfg, chaosExtras, secOpts, t, refreshLicense, doLogout]);
 
   const onStop = useCallback(async () => {
     setStatus('stopping');
@@ -260,6 +345,21 @@ export default function App() {
 
   /* approximate frame transport latency (server ts → now) */
   const frameLatency = frame ? Math.max(0, Math.min(9999, Date.now() - frame.ts)) : null;
+
+  /* block rendering until the session check settles */
+  if (auth !== 'ok') {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-4">
+        <img
+          src={logoAsav}
+          alt="Logo AsaveGuard"
+          className="h-14 w-14 rounded-[10%] object-cover ring-1 ring-slate-200 dark:ring-white/10"
+        />
+        <span className="h-6 w-6 animate-spin rounded-full border-2 border-slate-300 border-t-sky-500 dark:border-white/15 dark:border-t-sky-500" />
+        <p className="text-[12px] font-semibold text-slate-400 dark:text-zinc-500">{t('app.checking')}</p>
+      </div>
+    );
+  }
 
   return (
     <div className="relative min-h-screen">
@@ -291,12 +391,20 @@ export default function App() {
         onStop={onStop}
         theme={theme}
         onToggleTheme={toggleTheme}
+        onLogout={doLogout}
         error={error}
         setError={setError}
         nativeCfg={nativeCfg}
         setNativeCfg={setNativeCfg}
         chaosExtras={chaosExtras}
         setChaosExtras={setChaosExtras}
+        secOpts={secOpts}
+        setSecOpts={setSecOpts}
+        /* ---- licensing / trial UI ---- */
+        me={me}
+        license={license}
+        onOpenUpgrade={() => setUpgradeOpen(true)}
+        onSignOut={doLogout}
       />
 
       {/* ============ Split-Screen Command Center ============ */}
@@ -334,13 +442,28 @@ export default function App() {
         </div>
 
         <footer className="mt-7 hidden text-center text-[11px] text-slate-400 md:block dark:text-zinc-600">
-          AsaveGuard (QA Tester) — smoke &amp; chaos testing for your personal web apps. Targets: localhost, LAN,
-          staging, or live HTTPS.
+          {t('app.footer')}
         </footer>
       </main>
 
       {/* ================= Screenshot modal ================= */}
       {lightbox && <Lightbox issue={lightbox} onClose={() => setLightbox(null)} />}
+
+      {/* ================= Paywall (trial exhausted) & Upgrade ================= */}
+      <PaywallModal
+        open={paywallOpen}
+        used={license ? license.runsUsed : undefined}
+        limit={license ? license.trialLimit : 3}
+        onClose={() => setPaywallOpen(false)}
+        onUpgrade={() => {
+          setPaywallOpen(false);
+          setUpgradeOpen(true);
+        }}
+      />
+      <UpgradeModal open={upgradeOpen} onClose={() => setUpgradeOpen(false)} />
+
+      {/* ================= Floating AI Assistant (app info & usage guide) ================= */}
+      <AssistantChat />
     </div>
   );
 }

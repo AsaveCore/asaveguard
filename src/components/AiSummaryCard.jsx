@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { SparklesIcon, RefreshIcon, CheckIcon, WarnIcon, OctagonIcon, DownloadIcon, GlobeIcon, TerminalIcon, DeviceIcon } from './icons.jsx';
+import { SparklesIcon, RefreshIcon, CheckIcon, WarnIcon, OctagonIcon, DownloadIcon, GlobeIcon, TerminalIcon, DeviceIcon, KeyIcon } from './icons.jsx';
 import { fmtClock, loadLS } from '../lib/util.js';
+import { useI18n } from '../lib/i18n.jsx';
 
 /* ------------------------------------------------------------------ */
 /*  "AI Summary — Plain Language | Score %"                            */
@@ -9,18 +10,9 @@ import { fmtClock, loadLS } from '../lib/util.js';
 /* ------------------------------------------------------------------ */
 
 const BADGE_META = {
-  ok: {
-    text: 'Ready to Use ✓',
-    cls: 'bg-emerald-500/15 text-emerald-600 ring-emerald-500/40 dark:text-emerald-400'
-  },
-  minor: {
-    text: 'Minor Fixes Needed ⚠',
-    cls: 'bg-amber-500/15 text-amber-600 ring-amber-500/40 dark:text-amber-400'
-  },
-  critical: {
-    text: 'Critical Errors ✕',
-    cls: 'bg-rose-500/15 text-rose-600 ring-rose-500/40 dark:text-rose-400'
-  }
+  ok: { key: 'ai.badge.ok', cls: 'bg-emerald-500/15 text-emerald-600 ring-emerald-500/40 dark:text-emerald-400' },
+  minor: { key: 'ai.badge.minor', cls: 'bg-amber-500/15 text-amber-600 ring-amber-500/40 dark:text-amber-400' },
+  critical: { key: 'ai.badge.critical', cls: 'bg-rose-500/15 text-rose-600 ring-rose-500/40 dark:text-rose-400' }
 };
 
 function scoreTone(score) {
@@ -33,6 +25,7 @@ function scoreTone(score) {
 const TITLES = {
   en: { problems: 'Top Issues Found', suggestions: 'Practical Fix Suggestions', reread: 'Regenerate', source: 'Local summary', typing: 'AI is writing the summary…' }
 };
+void TITLES; /* superseded by the i18n dictionary — kept for reference */
 
 function TypingDots() {
   return (
@@ -58,6 +51,7 @@ function SkeletonLine({ w, delay }) {
 }
 
 export default function AiSummaryCard({ target, mode, stats, issues, summary, running, runId }) {
+  const { t } = useI18n();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -66,6 +60,21 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
   const [pdfBusy, setPdfBusy] = useState(false); // PDF report download in progress
   const [pdfError, setPdfError] = useState(null);
   const [lang, setLang] = useState('en'); // summary language: 'en' (default) | 'id' (Bahasa Indonesia)
+  /* ---- AI provider settings (Gemini 2.5 / OpenAI-compatible) ---- */
+  const [aiSettingsOpen, setAiSettingsOpen] = useState(false);
+  const [aiSettings, setAiSettings] = useState(() => loadLS('qa-ai-settings', {}) || {});
+  const AI_PROVIDERS = {
+    auto: t('ai.provider.auto'),
+    gemini: t('ai.provider.gemini'),
+    openai: t('ai.provider.openai')
+  };
+  const AI_MODELS = [
+    { id: 'gemini-3.5-flash', label: t('ai.model.35f') },
+    { id: 'gemini-3.5-flash-lite', label: t('ai.model.35fl') },
+    { id: 'gemini-3.8-flash', label: t('ai.model.38f') },
+    { id: 'gemini-2.5-flash', label: t('ai.model.25f') },
+    { id: 'gemini-2.5-pro', label: t('ai.model.25p') }
+  ];
   /* ---- Dev Mode (Module 4): technical logs for developers ---- */
   const [devMode, setDevMode] = useState(false);
   const [devData, setDevData] = useState(null);
@@ -107,7 +116,9 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
             ...report,
             language,
             apiKey: aiCfg.apiKey || undefined,
-            baseUrl: aiCfg.baseUrl || undefined
+            baseUrl: aiCfg.baseUrl || undefined,
+            provider: aiCfg.provider || 'auto',
+            model: aiCfg.model || undefined
           })
         });
         const json = await res.json().catch(() => ({}));
@@ -178,7 +189,6 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
   /* health badge + QA score are deterministic from the counts */
   const status = (stats.error || 0) > 0 ? 'critical' : (stats.warn || 0) > 0 ? 'minor' : 'ok';
   const badge = BADGE_META[status];
-  const T = TITLES.en;
 
   const hasReport = Boolean(summary) || (stats.pages || 0) > 0;
 
@@ -245,10 +255,10 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
             </span>
             <div className="mr-auto min-w-0">
               <h2 className="truncate text-sm font-bold tracking-tight text-zinc-900 dark:text-zinc-100">
-                AI Summary <span className="font-medium text-slate-500 dark:text-zinc-400">— Plain Language</span>
+                {t('ai.title')} <span className="font-medium text-slate-500 dark:text-zinc-400">{t('ai.subtitle')}</span>
               </h2>
               <p className="truncate text-[10.5px] font-medium text-slate-500 dark:text-zinc-500">
-                Casual explanations for non-technical readers, no tech jargon
+                {t('ai.tagline')}
               </p>
             </div>
             {/* Score % */}
@@ -257,7 +267,7 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
                 {score == null ? '—' : `${score}%`}
               </div>
               <div className="mt-1 font-mono text-[8.5px] font-bold uppercase tracking-[0.18em] text-slate-400 dark:text-zinc-500">
-                QA Score
+                {t('ai.qaScore')}
               </div>
             </div>
           </div>
@@ -274,7 +284,7 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
               ) : (
                 <CheckIcon className="h-3 w-3" />
               )}
-              {badge.text}
+              {t(badge.key)}
             </span>
             <button
               type="button"
@@ -284,7 +294,7 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
               title={lang === 'en' ? 'Terjemahkan ringkasan ke Bahasa Indonesia' : 'Switch the summary back to English'}
             >
               <GlobeIcon className="h-3.5 w-3.5" />
-              {lang === 'en' ? 'Indonesian' : 'English'}
+              {lang === 'en' ? t('ai.langBtn') : 'English'}
             </button>
             <button
               type="button"
@@ -297,7 +307,7 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
               title="Switch between the plain-language summary and the technical logs for developers"
             >
               <TerminalIcon className="h-3.5 w-3.5" />
-              {devMode ? 'Dev Mode (ON)' : 'Dev Mode'}
+              {devMode ? t('ai.devModeOn') : t('ai.devMode')}
             </button>
             <button
               type="button"
@@ -307,7 +317,20 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
               title="Ask the AI to rewrite the summary"
             >
               <RefreshIcon className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-              {T.reread}
+              {t('ai.reread')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setAiSettingsOpen((v) => !v)}
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-[11px] font-semibold transition-all active:scale-[0.97] ${
+                aiSettingsOpen
+                  ? 'border-zinc-900 bg-zinc-900 text-white dark:border-white dark:bg-white dark:text-zinc-900'
+                  : 'border-slate-300 bg-slate-100 text-slate-600 hover:border-zinc-500 hover:text-zinc-800 dark:border-white/15 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:text-white'
+              }`}
+              title="Choose the AI provider (Gemini 2.5), model and API key"
+            >
+              <KeyIcon className="h-3.5 w-3.5" />
+              {t('ai.settings')}
             </button>
             <button
               type="button"
@@ -321,11 +344,99 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
               title="Download the full test results as a PDF report"
             >
               <DownloadIcon className={`h-3.5 w-3.5 ${pdfBusy ? 'animate-bounce' : ''}`} />
-              {pdfBusy ? 'Preparing PDF…' : 'Download PDF'}
+              {pdfBusy ? t('bar.preparingPdf') : t('ai.downloadPdf')}
             </button>
           </div>
           {pdfError && (
-            <p className="mt-2 text-[11px] font-medium text-rose-600 dark:text-rose-400">PDF export failed: {pdfError}</p>
+            <p className="mt-2 text-[11px] font-medium text-rose-600 dark:text-rose-400">{t('ai.pdfError')} {pdfError}</p>
+          )}
+
+          {/* ---------- AI provider settings popover ---------- */}
+          {aiSettingsOpen && (
+            <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-white/[0.08] dark:bg-white/[0.03]">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-mono text-[10.5px] font-bold uppercase tracking-wider text-zinc-600 dark:text-zinc-300">
+                  {t('ai.engineSettings')}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setAiSettingsOpen(false)}
+                  className="text-[10px] font-semibold text-slate-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                >
+                  {t('common.close')}
+                </button>
+              </div>
+              <div className="mt-2.5 grid gap-2.5 sm:grid-cols-2">
+                <label className="block">
+                  <span className="text-[10px] font-bold uppercase tracking-wide text-slate-500 dark:text-zinc-400">{t('ai.provider')}</span>
+                  <select
+                    value={aiSettings.provider || 'auto'}
+                    onChange={(e) => setAiSettings((s) => ({ ...s, provider: e.target.value }))}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-[12px] font-medium text-zinc-800 outline-none focus:border-sky-500 dark:border-white/10 dark:bg-charcoal-800 dark:text-zinc-200"
+                  >
+                    {Object.entries(AI_PROVIDERS).map(([id, label]) => (
+                      <option key={id} value={id}>{label}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block">
+                  <span className="text-[10px] font-bold uppercase tracking-wide text-slate-500 dark:text-zinc-400">{t('ai.geminiModel')}</span>
+                  <select
+                    value={aiSettings.model || 'gemini-3.5-flash'}
+                    disabled={aiSettings.provider === 'openai'}
+                    onChange={(e) => setAiSettings((s) => ({ ...s, model: e.target.value }))}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-[12px] font-medium text-zinc-800 outline-none focus:border-sky-500 disabled:opacity-40 dark:border-white/10 dark:bg-charcoal-800 dark:text-zinc-200"
+                  >
+                    {AI_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>{m.label}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block sm:col-span-2">
+                  <span className="text-[10px] font-bold uppercase tracking-wide text-slate-500 dark:text-zinc-400">
+                    {t('ai.apiKey')}
+                  </span>
+                  <input
+                    type="password"
+                    value={aiSettings.apiKey || ''}
+                    onChange={(e) => setAiSettings((s) => ({ ...s, apiKey: e.target.value }))}
+                    placeholder={t('ai.apiKeyPh')}
+                    autoComplete="off"
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 font-mono text-[12px] text-zinc-800 outline-none placeholder:font-sans placeholder:text-slate-400 focus:border-sky-500 dark:border-white/10 dark:bg-charcoal-800 dark:text-zinc-200"
+                  />
+                </label>
+              </div>
+              <p className="mt-2 text-[10.5px] leading-relaxed text-slate-500 dark:text-zinc-500">
+                {t('ai.settingsNote')}
+              </p>
+              <div className="mt-2.5 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    try {
+                      localStorage.setItem('qa-ai-settings', JSON.stringify(aiSettings));
+                    } catch {}
+                    setAiSettingsOpen(false);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/40 bg-sky-500/10 px-3.5 py-1.5 text-[11px] font-semibold text-sky-600 transition-all hover:bg-sky-500/20 active:scale-[0.97] dark:text-sky-400"
+                >
+                  <CheckIcon className="h-3.5 w-3.5" /> {t('common.save')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const cleared = { provider: 'auto', model: 'gemini-3.5-flash', apiKey: '', baseUrl: '' };
+                    setAiSettings(cleared);
+                    try {
+                      localStorage.setItem('qa-ai-settings', JSON.stringify(cleared));
+                    } catch {}
+                  }}
+                  className="text-[11px] font-semibold text-slate-400 hover:text-rose-500"
+                >
+                  {t('common.reset')}
+                </button>
+              </div>
+            </div>
           )}
         </div>
 
@@ -334,7 +445,7 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
           {loading && (
             <div className="space-y-4" aria-live="polite">
               <div className="flex items-center gap-2 text-[12.5px] font-medium text-sky-600 dark:text-sky-400">
-                <TypingDots /> {T.typing}
+                <TypingDots /> {t('ai.typing')}
               </div>
               <div className="space-y-2.5">
                 <SkeletonLine w="92%" delay={0} />
@@ -374,7 +485,7 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
                     onClick={fetchDevReport}
                     className="mt-2.5 inline-flex items-center gap-1.5 rounded-full border border-rose-500/40 bg-rose-500/10 px-3.5 py-1.5 text-[11px] font-semibold text-rose-600 transition-all hover:bg-rose-500/20 dark:text-rose-400"
                   >
-                    <RefreshIcon className="h-3.5 w-3.5" /> Try Again
+                    <RefreshIcon className="h-3.5 w-3.5" /> {t('common.tryAgain')}
                   </button>
                 </div>
               )}
@@ -382,21 +493,21 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
                 <div className="space-y-3">
                   <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold text-slate-600 dark:text-zinc-300">
                     <span className="rounded-md bg-slate-200/70 px-2 py-1 font-mono text-[10px] dark:bg-charcoal-700">
-                      {devData.targetType === 'native' ? 'Native App' : 'Web'} · {devData.mode}
+                      {devData.targetType === 'native' ? t('vp.native') : 'Web'} · {devData.mode}
                     </span>
                     <span className="rounded-md bg-slate-200/70 px-2 py-1 font-mono text-[10px] dark:bg-charcoal-700">
-                      {devData.stats.pages} pages/screens · {devData.stats.clicks} interactions
+                      {devData.stats.pages} {t('ai.pagesInteractions')}
                     </span>
                     <span className="rounded-md bg-rose-500/10 px-2 py-1 font-mono text-[10px] text-rose-600 dark:text-rose-300">
-                      {devData.stats.error} critical / {devData.stats.warn} warnings
+                      {devData.stats.error} {t('bug.critical').toLowerCase()} / {devData.stats.warn} {t('bug.warning').toLowerCase()}
                     </span>
-                    <span className="tabular-nums text-[10px] text-slate-400">updated {fmtClock(devData.generatedAt)}</span>
+                    <span className="tabular-nums text-[10px] text-slate-400">{t('ai.updated')} {fmtClock(devData.generatedAt)}</span>
                   </div>
 
                   {/* failing / slow endpoints */}
                   <div className="rounded-xl border border-slate-200/70 p-3 dark:border-white/[0.08]">
                     <h3 className="flex items-center gap-1.5 font-mono text-[10.5px] font-bold uppercase tracking-wider text-zinc-600 dark:text-zinc-300">
-                      <WarnIcon className="h-3.5 w-3.5 text-rose-500" /> Failing / slow endpoints ({devData.endpoints.length})
+                      <WarnIcon className="h-3.5 w-3.5 text-rose-500" /> {t('ai.devEndpoints')} ({devData.endpoints.length})
                     </h3>
                     {devData.endpoints.length ? (
                       <ul className="mt-2 space-y-1.5">
@@ -421,14 +532,14 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
                         ))}
                       </ul>
                     ) : (
-                      <p className="mt-2 text-[11.5px] text-slate-500 dark:text-zinc-500">No failing or slow endpoints in this run.</p>
+                      <p className="mt-2 text-[11.5px] text-slate-500 dark:text-zinc-500">{t('ai.devEndpointsEmpty')}</p>
                     )}
                   </div>
 
                   {/* console errors */}
                   <div className="rounded-xl border border-slate-200/70 p-3 dark:border-white/[0.08]">
                     <h3 className="flex items-center gap-1.5 font-mono text-[10.5px] font-bold uppercase tracking-wider text-zinc-600 dark:text-zinc-300">
-                      <TerminalIcon className="h-3.5 w-3.5 text-sky-500" /> Console errors ({devData.consoleLines.length})
+                      <TerminalIcon className="h-3.5 w-3.5 text-sky-500" /> {t('ai.devConsole')} ({devData.consoleLines.length})
                     </h3>
                     {devData.consoleLines.length ? (
                       <ul className="mt-2 space-y-1.5">
@@ -444,14 +555,14 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
                         ))}
                       </ul>
                     ) : (
-                      <p className="mt-2 text-[11.5px] text-slate-500 dark:text-zinc-500">No console errors captured.</p>
+                      <p className="mt-2 text-[11.5px] text-slate-500 dark:text-zinc-500">{t('ai.devConsoleEmpty')}</p>
                     )}
                   </div>
 
                   {/* device logs (logcat / syslog) */}
                   <div className="rounded-xl border border-slate-200/70 p-3 dark:border-white/[0.08]">
                     <h3 className="flex items-center gap-1.5 font-mono text-[10.5px] font-bold uppercase tracking-wider text-zinc-600 dark:text-zinc-300">
-                      <DeviceIcon className="h-3.5 w-3.5 text-emerald-500" /> Device logs (logcat / syslog) ({devData.deviceLogs.length})
+                      <DeviceIcon className="h-3.5 w-3.5 text-emerald-500" /> {t('ai.devDevice')} ({devData.deviceLogs.length})
                     </h3>
                     {devData.deviceLogs.length ? (
                       <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto">
@@ -472,7 +583,7 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
                       </ul>
                     ) : (
                       <p className="mt-2 text-[11.5px] text-slate-500 dark:text-zinc-500">
-                        No device logs (native app runs capture logcat/syslog here).
+                        {t('ai.devDeviceEmpty')}
                       </p>
                     )}
                   </div>
@@ -481,7 +592,7 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
                   {(devData.canaryTrace.length > 0 || devData.chaosTrace.length > 0) && (
                     <div className="rounded-xl border border-slate-200/70 p-3 dark:border-white/[0.08]">
                       <h3 className="flex items-center gap-1.5 font-mono text-[10.5px] font-bold uppercase tracking-wider text-zinc-600 dark:text-zinc-300">
-                        <CheckIcon className="h-3.5 w-3.5 text-violet-500" /> Canary &amp; fault-injection trace
+                        <CheckIcon className="h-3.5 w-3.5 text-violet-500" /> {t('ai.devTrace')}
                       </h3>
                       <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto">
                         {[...devData.chaosTrace, ...devData.canaryTrace].slice(-20).map((l) => (
@@ -505,7 +616,7 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
                   {/* repro steps */}
                   <div className="rounded-xl border border-slate-200/70 p-3 dark:border-white/[0.08]">
                     <h3 className="flex items-center gap-1.5 font-mono text-[10.5px] font-bold uppercase tracking-wider text-zinc-600 dark:text-zinc-300">
-                      <SparklesIcon className="h-3.5 w-3.5 text-amber-500" /> Bug reproduction steps
+                        <SparklesIcon className="h-3.5 w-3.5 text-amber-500" /> {t('ai.devRepro')}
                     </h3>
                     {devData.reproSteps.length ? (
                       <ol className="mt-2 space-y-2">
@@ -525,7 +636,7 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
                         ))}
                       </ol>
                     ) : (
-                      <p className="mt-2 text-[11.5px] text-slate-500 dark:text-zinc-500">No issues found — nothing to reproduce.</p>
+                      <p className="mt-2 text-[11.5px] text-slate-500 dark:text-zinc-500">{t('ai.devReproEmpty')}</p>
                     )}
                   </div>
                 </div>
@@ -542,7 +653,7 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
                 disabled={!hasReport}
                 className="mt-2.5 inline-flex items-center gap-1.5 rounded-full border border-rose-500/40 bg-rose-500/10 px-3.5 py-1.5 text-[11px] font-semibold text-rose-600 transition-all hover:bg-rose-500/20 active:scale-[0.97] disabled:opacity-40 dark:text-rose-400"
               >
-                <RefreshIcon className="h-3.5 w-3.5" /> Try Again
+                <RefreshIcon className="h-3.5 w-3.5" /> {t('common.tryAgain')}
               </button>
             </div>
           )}
@@ -556,7 +667,7 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
               <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
                 <div className="rounded-xl border border-amber-500/25 bg-amber-500/5 p-3">
                   <h3 className="flex items-center gap-1.5 font-mono text-[10.5px] font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400">
-                    <WarnIcon className="h-3.5 w-3.5" /> {dataIsId ? 'Masalah Utama yang Ditemukan' : T.problems}
+                    <WarnIcon className="h-3.5 w-3.5" /> {dataIsId ? t('ai.problemsId') : t('ai.problems')}
                   </h3>
                   <ul className="mt-2.5 space-y-2">
                     {(data.problems || []).map((p, i) => (
@@ -572,7 +683,7 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
 
                 <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-3">
                   <h3 className="flex items-center gap-1.5 font-mono text-[10.5px] font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
-                    <CheckIcon className="h-3.5 w-3.5" /> {dataIsId ? 'Saran Perbaikan Praktis' : T.suggestions}
+                    <CheckIcon className="h-3.5 w-3.5" /> {dataIsId ? t('ai.suggestionsId') : t('ai.suggestions')}
                   </h3>
                   <ul className="mt-2.5 space-y-2">
                     {(data.suggestions || []).map((s, i) => (
@@ -591,9 +702,9 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
 
               <div className="mt-3.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10.5px] font-medium text-slate-500 dark:text-zinc-500">
                 <span className="rounded-md bg-slate-200/70 px-1.5 py-0.5 font-semibold text-slate-600 dark:bg-charcoal-700 dark:text-zinc-400">
-                  {data.source === 'ai' ? `AI${data.model ? ` · ${data.model}` : ''}` : T.source}
+                  {data.source === 'ai' ? `AI${data.model ? ` · ${data.model}` : ''}` : t('ai.source.local')}
                 </span>
-                <span>Language: {((data && data.language) || lang) === 'id' ? 'Indonesian' : 'English'}</span>
+                <span>{t('ai.language')} {((data && data.language) || lang) === 'id' ? 'Indonesian' : 'English'}</span>
                 <span className="tabular-nums">{fmtClock(data.generatedAt)}</span>
                 {summary && (
                   <span className="tabular-nums">
@@ -609,15 +720,15 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
               <SparklesIcon className="h-7 w-7 text-sky-400/50" />
               {running ? (
                 <p className="text-[12.5px] font-medium text-slate-600 dark:text-zinc-400">
-                  Test running — the AI will summarize the results as soon as the test finishes.
+                  {t('ai.idleRunning')}
                 </p>
               ) : (
                 <p className="text-[12.5px] font-medium text-slate-600 dark:text-zinc-400">
-                  The AI summary will appear here automatically after the test finishes.
+                  {t('ai.idle')}
                 </p>
               )}
               <p className="text-[11px] text-slate-500 dark:text-zinc-600">
-                Web health, top issues, and fix suggestions — in plain language.
+                {t('ai.idleNote')}
               </p>
             </div>
           )}

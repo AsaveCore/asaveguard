@@ -8,7 +8,23 @@ export const TYPE_LABEL = {
   'network-fail': 'Network fail',
   slow: 'Slow response',
   overflow: 'Layout overflow',
-  'no-validation': 'No validation'
+  'no-validation': 'No validation',
+  /* ---- security scan findings ---- */
+  'sec-db-error': 'Database error leaked',
+  'sec-sqli': 'SQL Injection',
+  'sec-xss': 'Cross-site scripting (XSS)',
+  'sec-file-exposed': 'Sensitive file exposed',
+  'sec-db-admin': 'DB admin panel exposed',
+  'sec-debug': 'Debug endpoint exposed',
+  'sec-listing': 'Directory listing',
+  'sec-cors': 'CORS misconfiguration',
+  'sec-graphql': 'GraphQL introspection',
+  'sec-header': 'Missing security header',
+  'sec-cookie': 'Insecure cookie flags',
+  'sec-secret': 'Secret/credential exposed',
+  'sec-transport': 'No TLS (plain HTTP)',
+  'sec-autocomplete': 'Password autocomplete',
+  'sec-info': 'Security info'
 };
 
 export function fmtClock(ts) {

@@ -1,6 +1,7 @@
 import React from 'react';
 import { LinkIcon, InputIcon, TableIcon, BracesIcon, CursorIcon, ScanIcon } from './icons.jsx';
 import { fmtClock } from '../lib/util.js';
+import { useI18n } from '../lib/i18n.jsx';
 
 /* ------------------------------------------------------------------ */
 /*  "Element Discovery" — real-time "What I Found" feed.               */
@@ -38,11 +39,12 @@ function shortUrl(u) {
 }
 
 export default function DiscoveryFeed({ found }) {
+  const { t } = useI18n();
   return (
     <section
       className="card animate-slide-in flex flex-col overflow-hidden"
       style={{ animationDelay: '170ms' }}
-      aria-label="Element discovery feed"
+      aria-label={t('disc.title')}
     >
       <header className="flex items-center gap-2.5 border-b border-slate-200/80 bg-slate-50/70 px-4 py-2.5 dark:border-white/[0.06] dark:bg-white/[0.03]">
         <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-sky-500/10 ring-1 ring-sky-500/25">
@@ -50,14 +52,14 @@ export default function DiscoveryFeed({ found }) {
         </span>
         <div className="mr-auto min-w-0">
           <h2 className="truncate font-mono text-[10.5px] font-bold uppercase tracking-[0.14em] text-zinc-600 dark:text-zinc-300">
-            Element Discovery
+            {t('disc.title')}
           </h2>
           <p className="truncate text-[10px] font-medium text-slate-500 dark:text-zinc-500">
-            What the bot found on each page
+            {t('disc.subtitle')}
           </p>
         </div>
         <span className="shrink-0 rounded-full bg-slate-500/10 px-2.5 py-1 font-mono text-[10px] font-bold tabular-nums text-slate-600 ring-1 ring-slate-400/30 dark:text-zinc-400">
-          {found.length} pages
+          {found.length} {t('disc.pages')}
         </span>
       </header>
 
@@ -66,7 +68,7 @@ export default function DiscoveryFeed({ found }) {
           <div className="flex h-full min-h-[80px] flex-col items-center justify-center gap-1.5 text-center">
             <ScanIcon className="h-6 w-6 text-slate-300 dark:text-charcoal-600" />
             <p className="text-[12px] font-medium text-slate-500 dark:text-zinc-500">
-              No data yet — the feed fills automatically as the bot scans.
+              {t('disc.empty')}
             </p>
           </div>
         ) : (
@@ -94,11 +96,11 @@ export default function DiscoveryFeed({ found }) {
                   </span>
                 </div>
                 <div className="mt-1.5 flex flex-wrap gap-1.5">
-                  <Metric Icon={LinkIcon} value={f.menuLinks ?? 0} label="menu links" tone="sky" />
-                  <Metric Icon={CursorIcon} value={f.buttons ?? 0} label="buttons" tone="slate" />
-                  <Metric Icon={InputIcon} value={f.formInputs ?? 0} label="form inputs" tone="amber" />
-                  <Metric Icon={TableIcon} value={f.tableRows ?? 0} label="table rows" tone="emerald" />
-                  <Metric Icon={BracesIcon} value={f.apiResponses ?? 0} label="API responses" tone="violet" />
+                  <Metric Icon={LinkIcon} value={f.menuLinks ?? 0} label={t('disc.menuLinks')} tone="sky" />
+                  <Metric Icon={CursorIcon} value={f.buttons ?? 0} label={t('disc.buttons')} tone="slate" />
+                  <Metric Icon={InputIcon} value={f.formInputs ?? 0} label={t('disc.formInputs')} tone="amber" />
+                  <Metric Icon={TableIcon} value={f.tableRows ?? 0} label={t('disc.tableRows')} tone="emerald" />
+                  <Metric Icon={BracesIcon} value={f.apiResponses ?? 0} label={t('disc.apiResponses')} tone="violet" />
                 </div>
               </li>
             ))}

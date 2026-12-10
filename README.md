@@ -6,6 +6,78 @@ Built with **Node.js + Express + Playwright** on the backend and a **React + Tai
 
 ---
 
+## Landing Page & Login
+
+The app ships with a public marketing landing page, a bilingual UI (EN/ID), OAuth sign-in and a 3-run free trial:
+
+| Route | Access | What it is |
+| --- | --- | --- |
+| `/` | Public | Landing page — hero with a live-dashboard mock, feature grid, "How it works" steps, free-trial band, CTA and footer. Follows the dark/light theme toggle. |
+| `/login` | Public | Sign-in card (username + password) **plus "Continue with Google" / "Continue with GitHub"** and a "try it free" shortcut. |
+| `/app` | Public (trial) | The QA Bot dashboard — works signed-in **or** as an anonymous visitor burning the free trial. |
+
+**Language toggle (EN | ID)** — a violet pill button on the landing page navbar, the login page and the dashboard top bar. The whole UI (landing, login, dashboard, popovers, modals, toasts) is translated; the choice persists in `localStorage` and defaults to the browser language (`id` → Indonesian, otherwise English). The AI assistant chat and the AI summary keep their own per-content language buttons.
+
+**Licensing (trial 3x → login → pay, VIP free forever)**
+
+| Plan | Who | Runs |
+| --- | --- | --- |
+| `trial` | Anonymous device (before sign-in) and new accounts | **3 free runs** (`TRIAL_RUNS` env), counted per device cookie / per account, enforced server-side on `POST /api/start` |
+| `vip` | Emails in the VIP list — `payshermann12@gmail.com`, `payshermann26@gmail.com`, `pay.shermann.ps@gmail.com`, `orcap180@gmail.com` (table `public.vip_emails` ∪ `VIP_EMAILS` env) | **Free forever, unlimited** — auto-promoted at OAuth login |
+| `paid` | Accounts activated after payment (SQL: `update public.app_users set plan='paid' where email=…`) | Unlimited |
+
+When the trial is exhausted, `POST /api/start` answers `402 TRIAL_EXHAUSTED` and the dashboard opens a **paywall modal** (sign in / upgrade). The **Upgrade modal** lists the perks, shows the VIP emails and records the upgrade request in the `payments` table (`POST /api/billing/request`). `GET /api/trial` returns the current plan/counter for the UI badge (`Trial · 1/3`, `VIP`, `PRO`).
+
+**Authentication** — two modes, same behavior from the UI's point of view:
+
+- **Supabase / PostgreSQL (optional, multi-account)** — run `docs/supabase-schema.sql` in the Supabase SQL Editor, then set `DATABASE_URL` in `.env` and restart. Accounts live in `public.app_users` (bcrypt-verified **inside the database** via pgcrypto; OAuth accounts have a NULL password hash), sessions persist across restarts in `public.user_sessions` (only the SHA-256 of the token is stored), trial counters in `public.trial_usage`, and every finished test run is archived in `public.test_runs`. Seed account: **admin / asaveguard** (plan `vip`).
+- **Fallback (zero config, single account)** — when `DATABASE_URL` is absent: credentials from `AUTH_USERNAME` / `AUTH_PASSWORD` (defaults: **admin / asaveguard** — plan `vip`) and in-memory stores for sessions, trial counters and OAuth accounts. Failed logins get a small constant delay to blunt brute-force guessing.
+
+In both modes the session token is delivered as an **HttpOnly cookie** (so `EventSource`/SSE just works) *and* a JSON body token for `Authorization: Bearer` API clients. The trial product surface (`/api/state`, `/api/events`, `/api/start`, `/api/stop`, `/api/report.pdf`, screenshots…) is open to anonymous visitors so the free trial works without an account; every other `/api/*` route still requires a session and the guard **fails closed** if the auth database is unreachable. **Sign out** lives in the account menu (the round avatar button, top-right of the dashboard).
+
+**OAuth (Google & GitHub)** — create OAuth clients and put the credentials in `.env`:
+
+```bash
+# Google: console.cloud.google.com → Credentials → OAuth client ID (Web app)
+#   redirect URI:  http://localhost:3000/api/auth/google/callback
+GOOGLE_CLIENT_ID=…apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=…
+
+# GitHub: Settings → Developer settings → OAuth Apps → New OAuth App
+#   callback URL:  http://localhost:3000/api/auth/github/callback
+GITHUB_CLIENT_ID=…
+GITHUB_CLIENT_SECRET=…
+
+# deployed on a public domain? also set:
+PUBLIC_ORIGIN=https://app.yourdomain.com
+```
+
+The flow is a standard OAuth 2.0 authorization-code grant with a CSRF `state` cookie; on callback the account is upserted by email (username derived from the email, unique-ified), VIP emails are auto-promoted, and a session is issued exactly like a password login. Until the client IDs are configured, the login buttons show a setup hint instead of failing silently.
+
+### Supabase quick start
+
+```bash
+# 1. Supabase Dashboard → SQL Editor → paste docs/supabase-schema.sql → Run
+#    (v2 schema: adds plan/runs_used to app_users, vip_emails, trial_usage,
+#     payments — and migrates any v1 database automatically)
+# 2. Project Settings → Database → Connection string → URI (Session/direct, port 5432)
+# 3. .env:
+#    DATABASE_URL=postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres
+# 4. restart → the boot log now says "auth: Supabase/PostgreSQL accounts"
+```
+
+Add another account from the SQL Editor:
+
+```sql
+insert into public.app_users (username, password_hash, role, plan)
+values ('qa2', crypt('PasswordKuat#2026', gen_salt('bf', 10)), 'tester', 'trial');
+
+-- activate a paying customer:
+-- update public.app_users set plan = 'paid' where email = 'orang@example.com';
+```
+
+---
+
 ## Setup
 
 Requirements: Node.js 18+ (Node 20/22/24 recommended).
@@ -24,10 +96,19 @@ npm run build
 npm start
 ```
 
-Then open **http://localhost:3000** (the QA Bot UI, *not* your target app).
+Then open **http://localhost:3000** — the landing page. Click **Sign In** (default: `admin` / `asaveguard`) to reach the QA Bot dashboard, *not* your target app.
 
 > If port 3000 is already used by your target app, run the bot on another port:
 > `PORT=4000 npm start` — then open http://localhost:4000.
+
+### Cloudflare Workers edition (UI + API)
+
+The repo also ships a **Cloudflare Workers deployment** (`worker/index.js` + `wrangler.toml`):
+the React UI and dashboard API (sign-in, trial, SSE, AI assistant) run on Cloudflare's
+global network with a custom domain or workers.dev URL. The Playwright engine itself
+cannot run serverless — **Start Test** is a Phase-1 placeholder there; run the Node.js
+edition above for real test runs. Full guide: [DEPLOY-CLOUDFLARE.md](DEPLOY-CLOUDFLARE.md)
+(`npm run build` → `npx wrangler login` → `npm run cf:deploy`).
 
 ---
 
@@ -113,6 +194,29 @@ Watch everything the bot sees, reads, and clicks **in real time** instead of wai
 - **Responsive** — Live Browser View + Live Data Feed stack vertically on mobile (375px) and sit side-by-side on desktop (≥1024px).
 - Reconnecting clients instantly replay the last frame, current step, and discovery feed (no blind waiting after a refresh).
 
+### Security Scan — Database Security & Vulnerability Detection
+
+The third mode, **Security**, turns AsaveGuard into a security auditor. It still crawls the app (menus, tabs, buttons) to discover pages, then runs a dedicated scanning phase (`lib/modules/security-scanner.js`) and reports every finding through the same Bug Inspector / AI Summary / PDF pipeline as the rest of the engine.
+
+**What it detects:**
+
+- **Database security** — raw database error messages leaked to the browser (MySQL/MariaDB, PostgreSQL, SQLite, MSSQL, Oracle, MongoDB, Sequelize/Prisma/Doctrine/PDO fingerprints), credentials inside connection strings (`mongodb://user:pass@…`), API keys/passwords in responses (AWS `AKIA…`, `sk_live_…`, `ghp_…`, private key blocks, `.env`-style secret assignments).
+- **Exposed resources** (54-path catalogue, SPA-fallback aware so a soft-404 index.html is never a false alarm) — `.env*`, `.git/config|HEAD|logs`, DB dumps (`backup.sql`, `dump.sql`, `db.sqlite`…), admin panels (phpMyAdmin, Adminer, pgAdmin, mongo-express), phpinfo, Spring Boot `/actuator`, Go `/debug/vars` & pprof, Prometheus `/metrics`, Swagger/OpenAPI, `.DS_Store`, `wp-config` backups, WordPress admin, directory listings.
+- **SQL Injection** — error-based probes: GET URL parameters (`?id=…` + quote payloads, fingerprint-only-when-probed comparison) and optional form submissions (`' OR '1'='1` with format-valid email variants). Active probes only use SELECT-ish tautologies — nothing destructive.
+- **Reflected XSS** — submits `asvgprobe"><svg onload=alert(1)>` into forms and flags raw, unescaped reflection in the DOM.
+- **Hardening** — missing security headers (CSP, X-Frame-Options, X-Content-Type-Options, HSTS, Referrer-Policy), `Server` version banner, session cookies without HttpOnly/Secure/SameSite, CORS misconfiguration (reflected + wildcard, with/without credentials — including common `/api/*` paths), GraphQL introspection enabled, app served over plain HTTP (localhost exempt).
+
+**Options** (Security Scan popover, shown when the Security mode is active): Active probes (form SQLi/XSS submit) · URL parameter SQLi probes · Sensitive file & admin panel probe. Header/cookie/DB-leak checks always run.
+
+| `securityScan` option | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` (`true` in Security mode) | Runs the security phase after the crawl |
+| `activeProbes` | `true` | Submits SQLi/XSS probe payloads into visible forms (max 3) |
+| `urlProbe` | `true` | Replays discovered URLs with quote payloads (max 8 param tests) |
+| `fileProbe` | `true` | Probes the sensitive-path catalogue |
+
+Example: `POST /api/start { "url": "http://localhost:8100", "mode": "security", "securityScan": { "enabled": true, "activeProbes": true } }`
+
 ---
 
 ## Configuration (env vars)
@@ -120,6 +224,14 @@ Watch everything the bot sees, reads, and clicks **in real time** instead of wai
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `PORT` | `3000` | Port for the QA Bot UI/API |
+| `AUTH_USERNAME` | `admin` | Login username for the dashboard (fallback mode, see `.env`) |
+| `AUTH_PASSWORD` | `asaveguard` | Login password for the dashboard (fallback mode, see `.env`) |
+| `DATABASE_URL` | — | Supabase/PostgreSQL connection string → multi-account mode (`app_users`, persistent sessions, trial counters, payments) |
+| `TRIAL_RUNS` | `3` | Free runs per trial device/account (VIP & paid = unlimited) |
+| `VIP_EMAILS` | — | Extra VIP emails (comma-separated), union of the built-in defaults and the `vip_emails` table |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | — | Google OAuth → "Continue with Google" (redirect `http://localhost:3000/api/auth/google/callback`) |
+| `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | — | GitHub OAuth → "Continue with GitHub" (callback `http://localhost:3000/api/auth/github/callback`) |
+| `PUBLIC_ORIGIN` | — | Public origin for OAuth redirect URIs when behind a reverse proxy / custom domain |
 | `MAX_ACTIONS` | `30` | Max clicks per run (BFS budget) |
 | `RUN_TIMEOUT_MS` | `600000` | Hard abort after 10 minutes |
 | `OPENAI_API_KEY` | — | Enables the OpenAI-compatible provider for the AI summary (`/api/explain-report`) |

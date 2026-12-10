@@ -1,27 +1,28 @@
 import React from 'react';
 import { GlobeIcon, MonitorIcon, PhoneIcon, ZapIcon, ScanIcon, NativeAppIcon } from './icons.jsx';
 import { fmtClock } from '../lib/util.js';
+import { useI18n } from '../lib/i18n.jsx';
 
 /* ------------------------------------------------------------------ */
 /*  "Live Browser CCTV" — framed Playwright viewport feed              */
-/*  macOS dots + address bar pill + LIVE SCANNING badge + cyan laser   */
-/*  scanline + bottom status pills (Chromium mode & latency)           */
 /* ------------------------------------------------------------------ */
 
 function LiveBadge() {
+  const { t } = useI18n();
   return (
     <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-red-500/10 px-2.5 py-1 font-mono text-[9.5px] font-bold uppercase tracking-[0.14em] text-red-600 ring-1 ring-red-500/30 dark:text-red-400">
       <span className="relative flex h-2 w-2">
         <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-red-500 opacity-70" />
         <span className="relative inline-flex h-2 w-2 rounded-full bg-red-500" />
       </span>
-      Live Scanning
+      {t('cctv.live')}
     </span>
   );
 }
 
 function IdleBadge({ status }) {
-  const label = status === 'done' ? 'Done' : status === 'error' ? 'Error' : 'Ready';
+  const { t } = useI18n();
+  const label = status === 'done' ? t('cctv.done') : status === 'error' ? t('cctv.error') : t('cctv.ready');
   return (
     <span className="inline-flex shrink-0 items-center rounded-full bg-slate-500/10 px-2.5 py-1 font-mono text-[9.5px] font-bold uppercase tracking-[0.14em] text-slate-500 ring-1 ring-slate-400/30 dark:text-zinc-400">
       {label}
@@ -30,6 +31,7 @@ function IdleBadge({ status }) {
 }
 
 export default function CctvCard({ frame, activity, running, status, target, headed, latency }) {
+  const { t } = useI18n();
   /* native mobile frames arrive as PNG (Appium screenshots); web frames are JPEG */
   const src = frame ? `data:image/${frame.format || 'jpeg'};base64,${frame.jpeg}` : null;
   const isNativeFeed = frame && frame.source === 'native';
@@ -49,7 +51,7 @@ export default function CctvCard({ frame, activity, running, status, target, hea
           <span className="h-2.5 w-2.5 rounded-full bg-emerald-500/90" />
         </span>
         <span className="ml-1 truncate font-mono text-[10.5px] font-bold uppercase tracking-[0.14em] text-zinc-600 dark:text-zinc-400">
-          Live Browser CCTV
+          {t('cctv.title')}
         </span>
         <span className="ml-auto shrink-0">{running ? <LiveBadge /> : <IdleBadge status={status} />}</span>
       </div>
@@ -62,7 +64,7 @@ export default function CctvCard({ frame, activity, running, status, target, hea
             className="min-w-0 flex-1 truncate font-mono text-[11px] text-slate-600 dark:text-zinc-300"
             title={displayUrl}
           >
-            {displayUrl || 'waiting for target…'}
+            {displayUrl || t('cctv.waiting')}
           </span>
           {viewport && (
             <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-slate-500/10 px-2 py-0.5 font-mono text-[9.5px] font-bold text-slate-500 dark:text-zinc-400">
@@ -86,10 +88,10 @@ export default function CctvCard({ frame, activity, running, status, target, hea
           <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
             <ScanIcon className="h-9 w-9 text-zinc-700" />
             <p className="text-[12.5px] font-medium text-zinc-400">
-              {running ? 'Connecting to the bot browser…' : 'Live preview will appear here'}
+              {running ? t('cctv.connecting') : t('cctv.previewIdle')}
             </p>
             <p className="text-[11px] text-zinc-600">
-              {running ? 'Fetching the first frame…' : 'Press Start Test to see what the bot sees.'}
+              {running ? t('cctv.fetching') : t('cctv.pressStart')}
             </p>
           </div>
         )}
@@ -156,7 +158,7 @@ export default function CctvCard({ frame, activity, running, status, target, hea
         )}
         <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-[10px] font-semibold text-slate-600 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300">
           <ZapIcon className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" />
-          Latency: {latency == null ? '—' : `${latency}ms`}
+          {t('cctv.latency')} {latency == null ? '—' : `${latency}ms`}
         </span>
       </div>
     </section>

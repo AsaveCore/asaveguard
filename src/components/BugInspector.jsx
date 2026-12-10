@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { CopyIcon, CheckIcon, WarnIcon, OctagonIcon, ChevronIcon } from './icons.jsx';
 import { TYPE_LABEL, fmtClock, copyText } from '../lib/util.js';
+import { useI18n } from '../lib/i18n.jsx';
 
 /* ------------------------------------------------------------------ */
 /*  "Findings & Quick Fixes (Bug Inspector)"                           */
@@ -9,12 +10,13 @@ import { TYPE_LABEL, fmtClock, copyText } from '../lib/util.js';
 /* ------------------------------------------------------------------ */
 
 const FILTERS = [
-  { id: 'all', label: 'All' },
-  { id: 'critical', label: 'Critical' },
-  { id: 'warning', label: 'Warning' }
+  { id: 'all', key: 'bug.all' },
+  { id: 'critical', key: 'bug.critical' },
+  { id: 'warning', key: 'bug.warning' }
 ];
 
 function SeverityBadge({ severity }) {
+  const { t } = useI18n();
   const critical = severity === 'critical';
   return (
     <span
@@ -25,13 +27,14 @@ function SeverityBadge({ severity }) {
       }`}
     >
       {critical ? <OctagonIcon className="h-3 w-3" /> : <WarnIcon className="h-3 w-3" />}
-      {critical ? 'Critical' : 'Warning'}
+      {critical ? t('bug.critical') : t('bug.warning')}
     </span>
   );
 }
 
 function IssueAccordion({ issue, open, onToggle, onOpenScreenshot, index }) {
   const [copied, setCopied] = useState(false);
+  const { t } = useI18n();
   const critical = issue.severity === 'critical';
 
   const copy = async () => {
@@ -109,7 +112,7 @@ function IssueAccordion({ issue, open, onToggle, onOpenScreenshot, index }) {
                 loading="lazy"
               />
               <span className="absolute bottom-1.5 right-1.5 rounded-md bg-black/60 px-2 py-0.5 text-[10px] font-medium text-white backdrop-blur">
-                Click to enlarge
+                {t('bug.enlarge')}
               </span>
             </button>
           )}
@@ -124,7 +127,7 @@ function IssueAccordion({ issue, open, onToggle, onOpenScreenshot, index }) {
             }`}
           >
             {copied ? <CheckIcon className="h-3.5 w-3.5" /> : <CopyIcon className="h-3.5 w-3.5" />}
-            {copied ? 'Fix prompt copied!' : 'Copy AI Fix Prompt'}
+            {copied ? t('bug.copied') : t('bug.copyPrompt')}
           </button>
         </div>
       )}
@@ -135,6 +138,7 @@ function IssueAccordion({ issue, open, onToggle, onOpenScreenshot, index }) {
 export default function BugInspector({ issues, onOpenScreenshot }) {
   const [filter, setFilter] = useState('all');
   const [openIds, setOpenIds] = useState(() => new Set());
+  const { t } = useI18n();
 
   const counts = useMemo(
     () => ({
@@ -166,13 +170,13 @@ export default function BugInspector({ issues, onOpenScreenshot }) {
     >
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-sm font-bold tracking-tight text-zinc-900 dark:text-zinc-100">
-          Findings &amp; Quick Fixes
+          {t('bug.title')}
         </h2>
         <span className="rounded-full border border-slate-200 bg-slate-100/80 px-2 py-0.5 font-mono text-[9px] font-bold uppercase tracking-[0.14em] text-slate-500 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-400">
-          Bug Inspector
+          {t('bug.badge')}
         </span>
         <span className="ml-auto text-[11px] font-medium text-slate-500 dark:text-zinc-500">
-          {counts.all} issues
+          {counts.all} {t('bug.issues')}
         </span>
       </div>
 
@@ -196,7 +200,7 @@ export default function BugInspector({ issues, onOpenScreenshot }) {
                   : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-slate-300 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-400'
               }`}
             >
-              {f.label} <span className="ml-0.5 font-bold">({n})</span>
+              {t(f.key)} <span className="ml-0.5 font-bold">({n})</span>
             </button>
           );
         })}
@@ -207,10 +211,10 @@ export default function BugInspector({ issues, onOpenScreenshot }) {
           <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-200 py-10 text-center dark:border-white/10">
             <ShieldNoBug />
             <p className="text-[13px] font-medium text-slate-600 dark:text-zinc-400">
-              {issues.length === 0 ? 'No issues detected yet' : 'No issues for this filter'}
+              {issues.length === 0 ? t('bug.noneYet') : t('bug.noneFilter')}
             </p>
             <p className="text-[11px] text-slate-500 dark:text-zinc-600">
-              {issues.length === 0 ? 'Run a test to start auditing the app' : 'Try another filter'}
+              {issues.length === 0 ? t('bug.runFirst') : t('bug.tryFilter')}
             </p>
           </div>
         ) : (

@@ -1,0 +1,46 @@
+# ================================================================
+#  AsaveGuard — Cloudflare Workers Edition (Phase 1: UI + API)
+#  Deploy: npx wrangler deploy     (see DEPLOY-CLOUDFLARE.md)
+#  Local dev: npm run build, then npx wrangler dev
+# ================================================================
+
+name = "asaveguard"
+main = "worker/index.js"
+compatibility_date = "2025-11-01"
+
+# The built React UI (dist/) is served as static assets straight from
+# Cloudflare's edge; /api/* requests fall through to the Worker above.
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"   # /login & /app serve index.html
+
+[vars]
+TRIAL_RUNS = "3"
+
+# ----------------------------------------------------------------
+# OPTIONAL — persistent trial counters (recommended for production)
+# ----------------------------------------------------------------
+# Without this binding the trial counter lives in per-isolate memory
+# (works, but resets when an isolate is recycled). To make it durable:
+#   1. npx wrangler kv namespace create TRIAL
+#   2. paste the returned id below, then uncomment the 3 lines:
+# [[kv_namespaces]]
+# binding = "KV"
+# id = "PASTE_KV_NAMESPACE_ID_HERE"
+
+# ----------------------------------------------------------------
+# OPTIONAL — custom domain (the zone must be on this CF account)
+# ----------------------------------------------------------------
+# Uncomment and replace with your hostname, then deploy again:
+# routes = [
+#   { pattern = "qa.yourdomain.com", custom_domain = true }
+# ]
+
+# ----------------------------------------------------------------
+# Secrets — set once per account (never commit them):
+#   npx wrangler secret put AUTH_USERNAME
+#   npx wrangler secret put AUTH_PASSWORD
+#   npx wrangler secret put SESSION_SECRET   (random 32+ chars)
+# Defaults when unset: admin / asaveguard (change before going public!)
+# ----------------------------------------------------------------

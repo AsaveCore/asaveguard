@@ -7,3 +7,4 @@ screenshots/
 .env.local
 data/
 *.db
+.wrangler/

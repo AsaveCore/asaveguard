@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { CopyIcon, CheckIcon } from './icons.jsx';
 import { fmtClock, LOG_STYLES, copyText } from '../lib/util.js';
+import { useI18n } from '../lib/i18n.jsx';
 
 /* ------------------------------------------------------------------ */
 /*  ">_ LIVE EXECUTION STREAM" — high-contrast developer terminal.     */
@@ -11,6 +12,7 @@ export default function TerminalCard({ logs, running, onClear }) {
   const bodyRef = useRef(null);
   const [stick, setStick] = useState(true);
   const [copied, setCopied] = useState(false);
+  const { t } = useI18n();
 
   useEffect(() => {
     if (stick && bodyRef.current) {
@@ -43,12 +45,12 @@ export default function TerminalCard({ logs, running, onClear }) {
     >
       <header className="flex items-center gap-2.5 border-b border-slate-200/80 bg-slate-50/70 px-4 py-2.5 dark:border-white/[0.06] dark:bg-white/[0.03]">
         <span className="truncate font-mono text-[10.5px] font-bold uppercase tracking-[0.14em] text-zinc-600 dark:text-zinc-400">
-          &gt;_ Live Execution Stream
+          {t('term.title')}
         </span>
         {running && (
           <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[9.5px] font-bold uppercase tracking-wider text-emerald-600 ring-1 ring-emerald-500/30 dark:text-emerald-400">
             <span className="h-1.5 w-1.5 animate-pulse-dot rounded-full bg-emerald-500" />
-            Live
+            {t('term.live')}
           </span>
         )}
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
@@ -57,8 +59,8 @@ export default function TerminalCard({ logs, running, onClear }) {
             type="button"
             onClick={copyAll}
             disabled={!logs.length}
-            title="Copy all logs"
-            aria-label="Copy all logs"
+            title={t('term.copyAll')}
+            aria-label={t('term.copyAll')}
             className={`rounded-lg p-1.5 transition-colors disabled:opacity-40 ${
               copied
                 ? 'text-emerald-500'
@@ -72,7 +74,7 @@ export default function TerminalCard({ logs, running, onClear }) {
             onClick={onClear}
             className="rounded-lg px-2 py-1 text-[11px] font-medium text-slate-400 transition-colors hover:bg-slate-200/60 hover:text-slate-600 dark:hover:bg-white/10 dark:hover:text-zinc-200"
           >
-            Clear
+            {t('term.clear')}
           </button>
         </div>
       </header>
@@ -84,9 +86,9 @@ export default function TerminalCard({ logs, running, onClear }) {
       >
         {logs.length === 0 && (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
-            <p className="text-zinc-600">Awaiting instructions…</p>
+            <p className="text-zinc-600">{t('term.awaiting')}</p>
             <p className="text-zinc-700">
-              Fill in the Target URL, then press <span className="text-amber-500/90">Start Test</span>
+              {t('term.fillUrl')} <span className="text-amber-500/90">{t('term.startTest')}</span>
             </p>
           </div>
         )}

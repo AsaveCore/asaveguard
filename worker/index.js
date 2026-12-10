@@ -1,0 +1,555 @@
+/* ==================================================================== */
+/*  AsaveGuard — Cloudflare Workers Edition (Phase 1: UI + API shell)   */
+/*                                                                      */
+/*  Serves the built React UI (dist/) as static assets and implements   */
+/*  the dashboard API surface the SPA expects:                          */
+/*                                                                      */
+/*    GET  /api/trial            licensing + plan badge (anon or user)  */
+/*    GET  /api/auth/check       session check (200 / 401)              */
+/*    POST /api/login            password sign-in (env credentials)     */
+/*    POST /api/logout           clears the session cookie              */
+/*    GET  /api/events           SSE stream: state snapshot + logs      */
+/*    POST /api/start            Phase 1 placeholder (engine pending)   */
+/*    POST /api/stop             noop ack                               */
+/*    POST /api/explain-report   rule-based plain-language summary      */
+/*    GET  /api/dev-report       placeholder (no engine results yet)    */
+/*    GET  /api/report.pdf       placeholder (no engine results yet)    */
+/*    POST /api/billing/request  upgrade request → KV (session needed)  */
+/*    POST /api/assistant        local knowledge-base assistant EN/ID   */
+/*    GET  /api/mobile/devices   Appium probe (not available here)      */
+/*    POST /api/mobile/app       native module placeholder              */
+/*    GET  /api/auth/google|github  → back to /login (OAuth off)        */
+/*                                                                      */
+/*  Sessions are stateless HMAC tokens (no KV required); trial counters */
+/*  use Workers KV when the optional KV binding is configured, and fall */
+/*  back to per-isolate memory otherwise.                               */
+/*                                                                      */
+/*  The Playwright test engine itself cannot run inside Workers —       */
+/*  run AsaveGuard via `npm start` on a Node.js server for full tests.  */
+/* ==================================================================== */
+
+const SESSION_COOKIE = 'asvg_session';
+const DEVICE_COOKIE = 'asvg_dev';
+const SESSION_TTL = 7 * 24 * 3600; // seconds
+
+const VIP_EMAILS_DEFAULT = [
+  'payshermann12@gmail.com',
+  'payshermann26@gmail.com',
+  'pay.shermann.ps@gmail.com',
+  'orcap180@gmail.com'
+];
+
+/* -------------------------------------------------------------------- */
+/*  Small helpers                                                        */
+/* -------------------------------------------------------------------- */
+
+const enc = new TextEncoder();
+
+const json = (data, status = 200, headers = {}) =>
+  new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', ...headers }
+  });
+
+const errResp = (message, status = 500) => json({ error: message }, status);
+
+function parseCookies(request) {
+  const out = {};
+  const raw = request.headers.get('Cookie') || '';
+  for (const part of raw.split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+const cookieHeader = (name, value, maxAge, httpOnly = true) =>
+  `${name}=${encodeURIComponent(value)}; Path=/; Max-Age=${maxAge}; SameSite=Lax; Secure${httpOnly ? '; HttpOnly' : ''}`;
+
+/* ---- base64url (RFC 4648 §5) for the stateless session token ---- */
+const b64url = (buf) =>
+  btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+const b64urlJson = (obj) => b64url(enc.encode(JSON.stringify(obj)));
+
+function b64urlDecodeJson(str) {
+  const pad = str.length % 4 ? '='.repeat(4 - (str.length % 4)) : '';
+  const b64 = str.replace(/-/g, '+').replace(/_/g, '/') + pad;
+  const bin = atob(b64);
+  return JSON.parse(new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0))));
+}
+
+async function hmacKey(secret) {
+  return crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+}
+
+async function hmacSign(key, data) {
+  return b64url(await crypto.subtle.sign('HMAC', key, enc.encode(data)));
+}
+
+const sigToBytes = (s) => {
+  const pad = s.length % 4 ? '='.repeat(4 - (s.length % 4)) : '';
+  const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/') + pad);
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+};
+
+/* -------------------------------------------------------------------- */
+/*  Config from env (with fallback-mode parity to the Express server)    */
+/* -------------------------------------------------------------------- */
+
+function config(env) {
+  return {
+    AUTH_USERNAME: env.AUTH_USERNAME || 'admin',
+    AUTH_PASSWORD: env.AUTH_PASSWORD || 'asaveguard',
+    /* Without an explicit SESSION_SECRET the token key is derived from the
+       admin password — fine for evaluation, but set the secret in prod. */
+    SESSION_SECRET: env.SESSION_SECRET || `asvg-${env.AUTH_PASSWORD || 'asaveguard'}-hmac`,
+    TRIAL_RUNS: Math.max(0, parseInt(env.TRIAL_RUNS || '3', 10) || 3),
+    VIP: new Set([...VIP_EMAILS_DEFAULT, ...String(env.VIP_EMAILS || '').split(',').map((s) => s.trim()).filter(Boolean)])
+  };
+}
+
+/* -------------------------------------------------------------------- */
+/*  Key-value store: Workers KV when bound, else in-memory (per isolate) */
+/* -------------------------------------------------------------------- */
+
+function store(env) {
+  if (env.KV && typeof env.KV.get === 'function') {
+    return {
+      persistent: true,
+      get: async (k) => env.KV.get(k),
+      put: async (k, v) => env.KV.put(k, String(v), { expirationTtl: 90 * 24 * 3600 })
+    };
+  }
+  const mem = (globalThis.__ASVG_KV__ ||= new Map());
+  return { persistent: false, get: async (k) => mem.get(k) ?? null, put: async (k, v) => void mem.set(k, String(v)) };
+}
+
+/* -------------------------------------------------------------------- */
+/*  Stateless session tokens: v1.<payload>.<hmac>                        */
+/* -------------------------------------------------------------------- */
+
+async function createSessionToken(cfg, username, plan) {
+  const key = await hmacKey(cfg.SESSION_SECRET);
+  const payload = { u: username, p: plan, iat: Date.now(), exp: Date.now() + SESSION_TTL * 1000 };
+  const body = b64urlJson(payload);
+  const sig = await hmacSign(key, body);
+  return `v1.${body}.${sig}`;
+}
+
+async function readSessionToken(cfg, token) {
+  if (!token || !token.startsWith('v1.')) return null;
+  const [, body, sig] = token.split('.');
+  if (!body || !sig) return null;
+  const key = await hmacKey(cfg.SESSION_SECRET);
+  const expect = await hmacSign(key, body);
+  if (expect.length !== sig.length) return null; // cheap length check before verify
+  const ok = await crypto.subtle.verify('HMAC', key, sigToBytes(sig), enc.encode(body));
+  if (!ok) return null;
+  try {
+    const payload = b64urlDecodeJson(body);
+    return payload.exp > Date.now() ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
+function getSession(request, cfg) {
+  const cookies = parseCookies(request);
+  let token = cookies[SESSION_COOKIE];
+  if (!token) {
+    const auth = request.headers.get('Authorization') || '';
+    if (auth.startsWith('Bearer ')) token = auth.slice(7).trim();
+  }
+  return token ? readSessionToken(cfg, token) : Promise.resolve(null);
+}
+
+/* -------------------------------------------------------------------- */
+/*  Licensing / trial counters                                           */
+/* -------------------------------------------------------------------- */
+
+async function trialInfo(request, env, cfg, st) {
+  const session = await getSession(request, cfg);
+  const cookies = parseCookies(request);
+  const devId = cookies[DEVICE_COOKIE] || null;
+  const headers = [];
+
+  let finalDevId = devId;
+  if (!finalDevId) {
+    finalDevId = crypto.randomUUID();
+    headers.push(cookieHeader(DEVICE_COOKIE, finalDevId, 365 * 24 * 3600));
+  }
+
+  const counterKey = session ? `trial:user:${session.u}` : `trial:dev:${finalDevId}`;
+  const used = parseInt((await st.get(counterKey)) || '0', 10) || 0;
+
+  const authenticated = Boolean(session);
+  const plan = session ? session.p : 'trial';
+  const unlimited = authenticated && (plan === 'vip' || plan === 'paid');
+  const remaining = unlimited ? null : Math.max(0, cfg.TRIAL_RUNS - used);
+
+  return {
+    info: {
+      authenticated,
+      anonymous: !authenticated,
+      username: session ? session.u : null,
+      plan,
+      unlimited,
+      runsUsed: used,
+      trialLimit: cfg.TRIAL_RUNS,
+      remaining,
+      providers: { google: false, github: false },
+      engine: 'workers-phase1'
+    },
+    headers,
+    counterKey
+  };
+}
+
+/* -------------------------------------------------------------------- */
+/*  Live state + SSE (per isolate; placeholder engine state)             */
+/* -------------------------------------------------------------------- */
+
+const state = (globalThis.__ASVG_STATE__ ||= {
+  status: 'idle',
+  startedAt: null,
+  finishedAt: null,
+  target: '',
+  stats: { pages: 0, pass: 0, warn: 0, error: 0, clicks: 0 },
+  issues: [],
+  logs: [] // { ts, level, msg }
+});
+
+function log(level, msg) {
+  const entry = { ts: Date.now(), level, msg };
+  state.logs.push(entry);
+  if (state.logs.length > 200) state.logs.splice(0, state.logs.length - 200);
+  return entry;
+}
+
+function snapshot() {
+  return {
+    status: state.status,
+    startedAt: state.startedAt,
+    finishedAt: state.finishedAt,
+    target: state.target,
+    stats: state.stats,
+    issues: state.issues
+  };
+}
+
+const sseEvent = (event, data) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+
+function sseResponse(request) {
+  const stream = new ReadableStream({
+    async start(controller) {
+      const push = (s) => {
+        try {
+          controller.enqueue(enc.encode(s));
+        } catch {
+          /* client gone */
+        }
+      };
+      push(sseEvent('state', snapshot()));
+      for (const entry of state.logs.slice(-100)) push(sseEvent('log', entry));
+      const hello = log('info', 'AsaveGuard Workers edition connected — Phase 1: UI + API layer.');
+      push(sseEvent('log', hello));
+      push(sseEvent('status', { status: state.status }));
+
+      /* keepalive pings keep proxies + EventSource healthy; close after 1h */
+      for (let i = 0; i < 240; i++) {
+        if (request.signal && request.signal.aborted) break;
+        await new Promise((r) => setTimeout(r, 15000));
+        push(': keepalive\n\n');
+      }
+      try {
+        controller.close();
+      } catch {
+        /* already closed */
+      }
+    }
+  });
+  return new Response(stream, {
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'X-Accel-Buffering': 'no'
+    }
+  });
+}
+
+/* -------------------------------------------------------------------- */
+/*  Rule-based plain-language summary (EN / ID)                          */
+/* -------------------------------------------------------------------- */
+
+function ruleSummary(report, language) {
+  const id = language === 'id';
+  const warn = report.warningsCount || 0;
+  const crit = report.criticalCount || 0;
+  const issues = Array.isArray(report.issues) ? report.issues : [];
+
+  const conclusion = id
+    ? crit > 0
+      ? `Situs Anda masih memiliki ${crit} kesalahan kritis yang perlu segera diperbaiki sebelum dipakai pengunjung.`
+      : warn > 0
+        ? `Situs Anda berfungsi dengan baik, namun ada ${warn} hal kecil yang sebaiknya dirapikan.`
+        : `Kabar baik! Situs Anda dalam kondisi aman dan siap digunakan.`
+    : crit > 0
+      ? `Your site still has ${crit} critical error(s) that should be fixed before visitors rely on it.`
+      : warn > 0
+        ? `Your site works well overall, with ${warn} minor issue(s) worth tidying up.`
+        : `Good news! Your site looks healthy and ready to use.`;
+
+  const problems = issues
+    .slice(0, 5)
+    .map((i) => `${i.title || i.type} — ${i.url || ''}`.trim());
+
+  const suggestions = id
+    ? [
+        'Perbaiki item bertanda ERROR pada Bug Inspector terlebih dahulu.',
+        'Uji ulang setelah perbaikan untuk memastikan tidak ada regresi.',
+        'Aktifkan HTTPS dan security header standar bila belum ada.',
+        'Jalankan Smoke Test rutin setiap kali rilis fitur baru.'
+      ]
+    : [
+        'Fix the ERROR-flagged items in the Bug Inspector first.',
+        'Re-run the test after fixing to confirm nothing regressed.',
+        'Enable HTTPS and standard security headers if missing.',
+        'Run a Smoke Test routinely after each new release.'
+      ];
+
+  return {
+    conclusion,
+    problems,
+    suggestions,
+    source: 'local',
+    language: id ? 'id' : 'en',
+    generatedAt: Date.now()
+  };
+}
+
+/* -------------------------------------------------------------------- */
+/*  Assistant — compact local knowledge base (EN / ID)                   */
+/* -------------------------------------------------------------------- */
+
+const KB = {
+  id: {
+    app: 'AsaveGuard adalah aplikasi QA Tester mandiri (React + API). Di edisi Cloudflare Workers ini, antarmuka, login, trial, dan API sudah aktif; engine pengujian Playwright berjalan pada edisi server Node.js (`npm start`).',
+    guide: [
+      'Isi kolom URL dengan alamat target lengkap (http:// atau https://).',
+      'Pilih mode: Smoke Test, Security Scan, atau Chaos Stress.',
+      'Opsional: isi Auto-Login agar tester bisa masuk ke halaman berproteksi.',
+      'Tekan Start Test dan pantau Terminal serta KPI secara realtime.',
+      'Setelah selesai: lihat AI Summary, Bug Inspector, dan unduh PDF.',
+      'Catatan edisi Workers: Start Test saat ini masih placeholder — jalankan edisi Node.js untuk tes nyata.'
+    ],
+    faq: [
+      { keys: ['unreachable', 'timeout', 'tidak bisa dibuka'], a: 'Target unreachable berarti URL target tidak bisa dibuka dalam batas waktu. Pastikan URL lengkap dengan http:// atau https:// lalu coba lagi.' },
+      { keys: ['pdf', 'laporan', 'report', 'unduh', 'download'], a: 'Selesaikan satu tes, lalu klik "Download PDF" di kartu AI Summary. PDF memuat skor QA, statistik, temuan + screenshot, dan saran perbaikan.' },
+      { keys: ['aman', 'produksi', 'merusak', 'bahaya'], a: 'Probe didesain aman: SQLi hanya tautologi SELECT tanpa DROP/DELETE, payload XSS tidak destruktif. Gunakan akun tes dan uji di staging bila memungkinkan.' },
+      { keys: ['trial', 'gratis', 'kuota', 'limit', 'bayar', 'harga'], a: 'Plan trial memberi 3 run gratis per perangkat/akun. Email VIP terdaftar gratis selamanya. Akun admin bawaan berplan VIP.' },
+      { keys: ['worker', 'cloudflare', 'engine', 'playwright'], a: 'Edisi Workers menyajikan UI + API di jaringan global Cloudflare. Engine Playwright tidak bisa berjalan di serverless — gunakan edisi Node.js (`npm start`) untuk menjalankan tes penuh.' },
+      { keys: ['auto-login', 'login', 'kredensial'], a: 'Auto-Login mengisi form login target otomatis sebelum crawl. Isi username + password di popover Auto-Login pada bar konfigurasi.' },
+      { keys: ['security', 'keamanan', 'sqli', 'xss'], a: 'Security Scan memeriksa header keamanan, cookie, CORS, file sensitif (.env/.git), SQL injection, XSS reflektif, hingga panel admin yang terekspos.' },
+      { keys: ['bahasa', 'language', 'indonesia', 'english'], a: 'Tombol EN|ID ada di navbar, halaman login, dan header asisten. AI Summary juga punya tombol bahasa tersendiri.' }
+    ],
+    fallback: 'Saya belum punya jawaban pasti di basis pengetahuan lokal. Coba tanya tentang: cara pakai, mode tes, Auto-Login, PDF, trial/VIP, atau edisi Cloudflare Workers.'
+  },
+  en: {
+    app: 'AsaveGuard is a standalone QA Tester (React + API). In this Cloudflare Workers edition the UI, sign-in, trial and API layer are live; the Playwright test engine runs on the Node.js server edition (`npm start`).',
+    guide: [
+      'Enter a full target URL (http:// or https://).',
+      'Pick a mode: Smoke Test, Security Scan, or Chaos Stress.',
+      'Optional: fill Auto-Login so the tester can enter protected pages.',
+      'Press Start Test and watch the Terminal and KPIs in real time.',
+      'When finished: check the AI Summary, Bug Inspector, and download the PDF.',
+      'Workers edition note: Start Test is a placeholder for now — run the Node.js edition for real tests.'
+    ],
+    faq: [
+      { keys: ['unreachable', 'timeout'], a: 'Target unreachable means the URL did not respond in time. Make sure the URL includes http:// or https:// and try again.' },
+      { keys: ['pdf', 'report', 'download'], a: 'Finish a run first, then click "Download PDF" on the AI Summary card. The PDF contains the QA score, stats, findings + screenshots, and fixes.' },
+      { keys: ['safe', 'production', 'dangerous'], a: 'Probes are designed to be safe: SQLi uses SELECT-only tautologies (no DROP/DELETE) and XSS payloads are non-destructive. Still, use a test account and prefer staging.' },
+      { keys: ['trial', 'free', 'quota', 'limit', 'price'], a: 'The trial plan grants 3 free runs per device/account. Listed VIP emails are free forever. The default admin account has the VIP plan.' },
+      { keys: ['worker', 'cloudflare', 'engine', 'playwright'], a: 'The Workers edition serves the UI + API from Cloudflare\u2019s global network. Playwright cannot run serverless — use the Node.js edition (`npm start`) for full test runs.' },
+      { keys: ['auto-login', 'login', 'credential'], a: 'Auto-Login fills the target app\u2019s login form before crawling. Set the username + password in the Auto-Login popover on the command bar.' },
+      { keys: ['security', 'sqli', 'xss'], a: 'Security Scan checks security headers, cookies, CORS, sensitive files (.env/.git), SQL injection, reflected XSS, and exposed admin panels.' },
+      { keys: ['language', 'indonesian', 'english'], a: 'The EN|ID toggle lives on the navbar, login page, and assistant header. The AI Summary card has its own language button too.' }
+    ],
+    fallback: 'I don\u2019t have a confident local answer for that. Try asking about: usage, test modes, Auto-Login, PDF reports, trial/VIP, or the Cloudflare Workers edition.'
+  }
+};
+
+function assistantReply(question, language) {
+  const T = KB[language === 'id' ? 'id' : 'en'];
+  const q = String(question || '').toLowerCase();
+  if (!q.trim()) return { answer: language === 'id' ? 'Silakan tulis pertanyaan Anda.' : 'Please type your question.', source: 'local' };
+  if (/^(panduan|guide|help|bantuan)$/.test(q)) {
+    return { answer: `${T.app}\n\n${T.guide.map((s, i) => `${i + 1}. ${s}`).join('\n')}`, source: 'local' };
+  }
+  let best = null;
+  let bestScore = 0;
+  for (const item of T.faq) {
+    const score = item.keys.reduce((n, k) => n + (q.includes(k) ? (k.length >= 6 ? 2 : 1) : 0), 0);
+    if (score > bestScore) {
+      bestScore = score;
+      best = item;
+    }
+  }
+  if (best && bestScore >= 2) return { answer: best.a, source: 'local' };
+  if (bestScore >= 1 && best) return { answer: `${T.app} ${best.a}`, source: 'local' };
+  return { answer: T.fallback, source: 'local' };
+}
+
+/* -------------------------------------------------------------------- */
+/*  Router                                                               */
+/* -------------------------------------------------------------------- */
+
+async function handleApi(request, env, cfg, st, path) {
+  const method = request.method.toUpperCase();
+  const url = new URL(request.url);
+
+  /* ---- public licensing surface (anonymous + signed-in) ---- */
+  if (path === '/api/trial' && method === 'GET') {
+    const t = await trialInfo(request, env, cfg, st);
+    return json(t.info, 200, { 'Set-Cookie': t.headers.join(', ') });
+  }
+
+  if (path === '/api/auth/check' && method === 'GET') {
+    const session = await getSession(request, cfg);
+    if (!session) return json({ authenticated: false }, 401);
+    return json({ authenticated: true, username: session.u, plan: session.p });
+  }
+
+  if (path === '/api/login' && method === 'POST') {
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {
+      /* invalid JSON */
+    }
+    const username = String(body.username || '').trim();
+    const password = String(body.password || '');
+    const okUser = username === cfg.AUTH_USERNAME;
+    const okPass = password === cfg.AUTH_PASSWORD;
+    if (!okUser || !okPass) {
+      await new Promise((r) => setTimeout(r, 300)); // blunt brute-force guessing
+      return errResp('Invalid username or password.', 401);
+    }
+    const plan = 'vip'; // env account — VIP parity with the Node.js fallback mode
+    const token = await createSessionToken(cfg, username, plan);
+    log('ok', `Signed in: ${username} (vip)`);
+    return json(
+      { ok: true, token, username, plan },
+      200,
+      { 'Set-Cookie': cookieHeader(SESSION_COOKIE, token, SESSION_TTL) }
+    );
+  }
+
+  if (path === '/api/logout' && method === 'POST') {
+    return json({ ok: true }, 200, {
+      'Set-Cookie': `${SESSION_COOKIE}=; Path=/; Max-Age=0; SameSite=Lax; Secure; HttpOnly`
+    });
+  }
+
+  if (path === '/api/events' && method === 'GET') return sseResponse(request);
+
+  if (path === '/api/start' && method === 'POST') {
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {
+      /* invalid JSON */
+    }
+    log('warn', `Start requested for ${body.url || 'target'} — engine not available in the Workers edition.`);
+    return errResp(
+      'The test engine (Playwright) needs a full Node.js server and cannot run inside Cloudflare Workers. This Workers edition (Phase 1) serves the UI, accounts, trial and API. Run `npm start` on a Node.js host for real test runs.',
+      503
+    );
+  }
+
+  if (path === '/api/stop' && method === 'POST') return json({ ok: true, status: state.status });
+
+  if (path === '/api/explain-report' && method === 'POST') {
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {
+      /* invalid JSON */
+    }
+    const language = body.language === 'id' ? 'id' : 'en';
+    return json(ruleSummary(body, language));
+  }
+
+  if (path === '/api/dev-report' && method === 'GET') {
+    return errResp('No test results yet — the test engine is not part of the Workers edition (Phase 1).', 404);
+  }
+
+  if (path === '/api/report.pdf' && method === 'GET') {
+    return errResp('No test results yet — the PDF report is generated by the Node.js edition after a real test run.', 404);
+  }
+
+  if (path === '/api/billing/request' && method === 'POST') {
+    const session = await getSession(request, cfg);
+    if (!session) return errResp('Sign in first to request an upgrade.', 401);
+    const id = crypto.randomUUID();
+    await st.put(`payment:${id}`, JSON.stringify({ id, user: session.u, at: Date.now(), status: 'requested' }));
+    return json({ ok: true, payment: { id, user: session.u, status: 'requested' } });
+  }
+
+  if (path === '/api/assistant' && method === 'POST') {
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {
+      /* invalid JSON */
+    }
+    const language = body.language === 'id' ? 'id' : 'en';
+    const { answer, source } = assistantReply(body.question, language);
+    return json({ answer, source });
+  }
+
+  /* ---- native/mobile module: Appium lives on the Node.js edition ---- */
+  if (path === '/api/mobile/devices' && method === 'GET') {
+    return json({ appium: { reachable: false, reason: 'Node.js edition required' }, devices: [] });
+  }
+  if (path === '/api/mobile/app' && method === 'POST') {
+    return errResp('Native app testing (.apk/.ipa) is not available in the Workers edition.', 503);
+  }
+  if (path === '/api/mobile/app' && method === 'DELETE') {
+    return json({ ok: true });
+  }
+
+  /* ---- OAuth: not configured in the Workers edition ---- */
+  if (path === '/api/auth/google' || path === '/api/auth/github') {
+    return Response.redirect(`${url.origin}/login?oauth_error=1`, 302);
+  }
+
+  return errResp('Not found.', 404);
+}
+
+/* -------------------------------------------------------------------- */
+/*  Entry point                                                          */
+/* -------------------------------------------------------------------- */
+
+export default {
+  async fetch(request, env, ctx) {
+    const cfg = config(env);
+    const st = store(env);
+    const { pathname } = new URL(request.url);
+
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: { Allow: 'GET, POST, DELETE, OPTIONS' } });
+    }
+
+    if (pathname.startsWith('/api/') || pathname === '/api') {
+      try {
+        return await handleApi(request, env, cfg, st, pathname);
+      } catch (e) {
+        return errResp(`API error: ${e && e.message ? e.message : 'unknown'}`, 500);
+      }
+    }
+
+    /* everything else: static assets from dist/ (SPA fallback for /login, /app) */
+    return env.ASSETS.fetch(request);
+  }
+};

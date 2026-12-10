@@ -26,6 +26,24 @@ export const GlobeIcon = (p) => (
   </svg>
 );
 
+export const RadarIcon = (p) => (
+  <svg {...base(p)}>
+    <circle cx="12" cy="12" r="9" />
+    <circle cx="12" cy="12" r="4.5" />
+    <path d="M12 12l5.5-5.5" />
+    <circle cx="12" cy="12" r="1" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+export const DatabaseIcon = (p) => (
+  <svg {...base(p)}>
+    <ellipse cx="12" cy="5.5" rx="8" ry="3" />
+    <path d="M4 5.5V12c0 1.7 3.6 3 8 3s8-1.3 8-3V5.5" />
+    <path d="M4 12v6.5c0 1.7 3.6 3 8 3s8-1.3 8-3V12" />
+  </svg>
+);
+
+
 export const ShieldIcon = (p) => (
   <svg {...base(p)}>
     <path d="M12 3l7 3v5c0 4.5-3 8.4-7 10-4-1.6-7-5.5-7-10V6l7-3z" />
@@ -279,6 +297,14 @@ export const FlaskIcon = (p) => (
   <svg {...base(p)}>
     <path d="M9.5 3h5M10.5 3v6l-5.5 9a2 2 0 001.7 3h10.6a2 2 0 001.7-3L13.5 9V3" />
     <path d="M7.5 15h9" />
+  </svg>
+);
+
+export const LogoutIcon = (p) => (
+  <svg {...base(p)}>
+    <path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4" />
+    <path d="M16 17l5-5-5-5" />
+    <path d="M21 12H9" />
   </svg>
 );
 

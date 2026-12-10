@@ -5,11 +5,28 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { QARunner, normalizeUrl } from './lib/runner.js';
 import { explainReport } from './lib/explainer.js';
+import { assistantReply } from './lib/assistant.js';
 import { generateReportPdf } from './lib/report.js';
 import { MobileRunner, listDevices } from './lib/modules/mobile-engine.js';
 import { NetworkChaos } from './lib/modules/network-chaos.js';
 import { TechLog } from './lib/modules/techlog.js';
 import { moduleStatuses } from './lib/modules/index.js';
+import { dbEnabled, verifyLoginDb, createSessionDb, getSessionDb, destroySessionDb, purgeExpiredSessionsDb, recordTestRunSafe, vipEmailsDb, incrTrialDeviceDb, incrUserRunsDb, upsertOauthUserDb, createPaymentDb } from './lib/auth-store.js';
+
+/* ---- .env loader (no dependency): KEY=VALUE lines, existing env wins ---- */
+try {
+  const envPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '.env');
+  if (fs.existsSync(envPath)) {
+    for (const line of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+      const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
+      if (!m || line.trim().startsWith('#')) continue;
+      const val = m[2].trim().replace(/^["']|["']$/g, '');
+      if (!(m[1] in process.env)) process.env[m[1]] = val;
+    }
+  }
+} catch {
+  /* .env missing/unreadable → env vars stay as-is */
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname);
@@ -23,6 +40,475 @@ fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 const app = express();
 app.use(express.json({ limit: '256kb' }));
+
+/* ------------------------------------------------------------------ */
+/*  Authentication & licensing — two storage modes                     */
+/*   · Supabase/PostgreSQL (DATABASE_URL set): accounts in app_users,  */
+/*     sessions in user_sessions (only the SHA-256 of the token),      */
+/*     trial counters in trial_usage, VIP list in vip_emails,          */
+/*     upgrade requests in payments.                                   */
+/*   · Fallback (zero config): single env account + in-memory stores   */
+/*     for sessions, trial counters and OAuth accounts.                */
+/*  Plans: trial (3 free runs per device/account) · vip (email         */
+/*  whitelist — free forever) · paid (activated after payment).        */
+/*  OAuth: sign-in with Google and GitHub (client IDs from .env).      */
+/* ------------------------------------------------------------------ */
+
+const AUTH_USERNAME = process.env.AUTH_USERNAME || 'admin';
+const AUTH_PASSWORD = process.env.AUTH_PASSWORD || 'asaveguard';
+const SESSION_COOKIE = 'asvg_session';
+const DEVICE_COOKIE = 'asvg_device';
+const OAUTH_STATE_COOKIE = 'asvg_oauth';
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+/* how many free runs a trial (anonymous device or trial account) gets */
+const TRIAL_LIMIT = Math.max(0, parseInt(process.env.TRIAL_RUNS || '3', 10) || 3);
+
+/* VIP emails = built-in defaults ∪ VIP_EMAILS env ∪ vip_emails table (DB) */
+const VIP_EMAILS_DEFAULT = [
+  'payshermann12@gmail.com',
+  'payshermann26@gmail.com',
+  'pay.shermann.ps@gmail.com',
+  'orcap180@gmail.com'
+];
+const vipEnv = new Set(
+  String(process.env.VIP_EMAILS || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+);
+let vipDbCache = null;
+let vipDbCacheAt = 0;
+async function vipEmailSet() {
+  if (dbEnabled() && Date.now() - vipDbCacheAt > 60000) {
+    try {
+      vipDbCache = new Set(await vipEmailsDb());
+      vipDbCacheAt = Date.now();
+    } catch {
+      /* keep the previous cache on DB hiccups */
+    }
+  }
+  const set = new Set(vipEnv);
+  VIP_EMAILS_DEFAULT.forEach((e) => set.add(e));
+  if (vipDbCache) vipDbCache.forEach((e) => set.add(String(e).toLowerCase()));
+  return set;
+}
+const isVipEmail = async (email) => (email ? (await vipEmailSet()).has(String(email).toLowerCase()) : false);
+
+/* OAuth 2.0 providers — endpoints are env-overridable so the flow can be
+   exercised against a local mock IdP in tests */
+const oauthCfg = {
+  google: {
+    id: process.env.GOOGLE_CLIENT_ID || '',
+    secret: process.env.GOOGLE_CLIENT_SECRET || '',
+    authUrl: process.env.GOOGLE_AUTH_URL || 'https://accounts.google.com/o/oauth2/v2/auth',
+    tokenUrl: process.env.GOOGLE_TOKEN_URL || 'https://oauth2.googleapis.com/token',
+    userUrl: process.env.GOOGLE_USERINFO_URL || 'https://openidconnect.googleapis.com/v1/userinfo',
+    scope: process.env.GOOGLE_SCOPE || 'openid email profile'
+  },
+  github: {
+    id: process.env.GITHUB_CLIENT_ID || '',
+    secret: process.env.GITHUB_CLIENT_SECRET || '',
+    authUrl: process.env.GITHUB_AUTH_URL || 'https://github.com/login/oauth/authorize',
+    tokenUrl: process.env.GITHUB_TOKEN_URL || 'https://github.com/login/oauth/access_token',
+    userUrl: process.env.GITHUB_USER_URL || 'https://api.github.com/user',
+    emailsUrl: process.env.GITHUB_EMAILS_URL || 'https://api.github.com/user/emails',
+    scope: process.env.GITHUB_SCOPE || 'read:user user:email'
+  }
+};
+const oauthEnabled = (k) => Boolean(oauthCfg[k].id && oauthCfg[k].secret);
+
+/* public origin for OAuth redirect URIs (reverse-proxy aware) */
+function publicOrigin(req) {
+  if (process.env.PUBLIC_ORIGIN) return String(process.env.PUBLIC_ORIGIN).replace(/\/+$/, '');
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+  const host = req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`;
+  return `${proto}://${host}`;
+}
+
+const sessions = new Map(); // token → { exp, userId, username, email, plan } — fallback mode only
+const trialDevices = new Map(); // deviceId → { runs } — anonymous trial (fallback mode)
+const oauthMemUsers = new Map(); // email → { id, username, email, plan, runs } — OAuth (fallback mode)
+const paymentsMem = []; // upgrade requests (fallback mode)
+
+function parseCookies(header) {
+  const out = {};
+  if (!header) return out;
+  for (const part of header.split(';')) {
+    const i = part.indexOf('=');
+    if (i === -1) continue;
+    try {
+      out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    } catch {
+      /* malformed cookie value — ignore it */
+    }
+  }
+  return out;
+}
+
+function validSessionMem(token) {
+  if (!token) return null;
+  const s = sessions.get(token);
+  if (!s) return null;
+  if (Date.now() > s.exp) {
+    sessions.delete(token);
+    return null;
+  }
+  return { userId: s.userId || null, username: s.username, email: s.email || null, plan: s.plan || 'trial', runsUsed: s.runsUsed || 0 };
+}
+
+/* pure extraction — no validity check (in order): HttpOnly cookie ·
+   Authorization Bearer · ?token= */
+function extractToken(req) {
+  const cookies = parseCookies(req.headers.cookie);
+  if (cookies[SESSION_COOKIE]) return cookies[SESSION_COOKIE];
+  const auth = req.headers.authorization || '';
+  if (auth.startsWith('Bearer ')) return auth.slice(7).trim();
+  const q = req.query && typeof req.query.token === 'string' ? req.query.token : null;
+  return q || null;
+}
+
+/* token → { userId, username, email, plan, runsUsed } | null. DB mode when
+   configured, in-memory otherwise; fails CLOSED if the DB is unreachable. */
+async function isValidSession(token) {
+  if (!token) return null;
+  if (dbEnabled()) {
+    try {
+      const r = await getSessionDb(token); // { user_id, username, plan, runs_used } | null
+      if (!r) return null;
+      return { userId: r.user_id, username: r.username, email: null, plan: r.plan || 'trial', runsUsed: Number(r.runs_used || 0) };
+    } catch (e) {
+      console.warn('[auth] session check failed (DB unreachable):', e.message);
+      return null;
+    }
+  }
+  return validSessionMem(token);
+}
+
+function setSessionCookie(res, token, maxAgeSec) {
+  res.cookie(SESSION_COOKIE, token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    path: '/',
+    maxAge: Math.max(0, maxAgeSec) * 1000
+  });
+}
+
+/* anonymous device identity — 1-year cookie so the 3-run free trial is
+   per device even before the visitor creates an account */
+app.use((req, res, next) => {
+  const c = parseCookies(req.headers.cookie || '')[DEVICE_COOKIE];
+  if (c && /^[0-9a-f-]{36}$/i.test(c)) {
+    req.deviceId = c;
+    return next();
+  }
+  req.deviceId = crypto.randomUUID();
+  res.cookie(DEVICE_COOKIE, req.deviceId, {
+    httpOnly: true,
+    sameSite: 'lax',
+    path: '/',
+    maxAge: 365 * 24 * 3600 * 1000
+  });
+  next();
+});
+
+/* resolve the license for a run request: VIP/paid → unlimited, trial →
+   3 runs (per account when signed in, per device cookie when anonymous).
+   Counters are incremented BEFORE the run starts. */
+async function resolveLicense(req) {
+  const sess = req.authUser || (await isValidSession(extractToken(req)));
+  if (sess) {
+    req.authUser = sess;
+    const plan = sess.plan || 'trial';
+    if (plan === 'vip' || plan === 'paid') return { allowed: true, plan, unlimited: true, limit: TRIAL_LIMIT };
+    if (dbEnabled() && sess.userId) {
+      try {
+        const n = await incrUserRunsDb(sess.userId);
+        return { allowed: n <= TRIAL_LIMIT, plan, runsUsed: n, limit: TRIAL_LIMIT, remaining: Math.max(0, TRIAL_LIMIT - n) };
+      } catch (e) {
+        console.warn('[license] counter failed:', e.message);
+        return { allowed: false, plan, limit: TRIAL_LIMIT, runsUsed: sess.runsUsed || TRIAL_LIMIT };
+      }
+    }
+    if (sess.email && oauthMemUsers.has(sess.email)) {
+      const rec = oauthMemUsers.get(sess.email);
+      rec.runs = (rec.runs || 0) + 1;
+      return { allowed: rec.runs <= TRIAL_LIMIT, plan, runsUsed: rec.runs, limit: TRIAL_LIMIT, remaining: Math.max(0, TRIAL_LIMIT - rec.runs) };
+    }
+    return { allowed: true, plan, unlimited: true, limit: TRIAL_LIMIT }; // env owner account
+  }
+  /* anonymous — per-device trial */
+  const rec = trialDevices.get(req.deviceId) || { runs: 0 };
+  if (dbEnabled()) {
+    try {
+      const n = await incrTrialDeviceDb(req.deviceId, req.ip || null, req.headers['user-agent'] || null);
+      rec.runs = n;
+      trialDevices.set(req.deviceId, rec);
+      return { allowed: n <= TRIAL_LIMIT, plan: 'trial', runsUsed: n, limit: TRIAL_LIMIT, remaining: Math.max(0, TRIAL_LIMIT - n) };
+    } catch {
+      /* DB hiccup → fall through to the in-memory counter */
+    }
+  }
+  rec.runs += 1;
+  trialDevices.set(req.deviceId, rec);
+  return { allowed: rec.runs <= TRIAL_LIMIT, plan: 'trial', runsUsed: rec.runs, limit: TRIAL_LIMIT, remaining: Math.max(0, TRIAL_LIMIT - rec.runs) };
+}
+
+/* OAuth account upsert (DB via SQL helper, memory otherwise) + VIP promotion */
+async function upsertOauthUser({ email, name }) {
+  if (dbEnabled()) return upsertOauthUserDb({ email, name });
+  const mail = String(email).toLowerCase();
+  let u = oauthMemUsers.get(mail);
+  if (!u) {
+    const base = (mail.split('@')[0] || 'user').replace(/[^A-Za-z0-9._-]/g, '').slice(0, 24) || 'user';
+    const taken = new Set([AUTH_USERNAME.toLowerCase()]);
+    for (const x of oauthMemUsers.values()) taken.add(x.username.toLowerCase());
+    let username = base;
+    for (let i = 2; taken.has(username); i++) username = `${base}-${i}`.slice(0, 32);
+    u = { id: crypto.randomUUID(), username, email: mail, plan: 'trial', runs: 0 };
+    oauthMemUsers.set(mail, u);
+  }
+  if (await isVipEmail(mail)) u.plan = 'vip';
+  return { id: u.id, username: u.username, email: u.email, plan: u.plan };
+}
+
+/* guard /api/* — a small whitelist stays open so anonymous visitors can use
+   their free trial (3 runs, enforced on /api/start); everything else needs a
+   session. Static /screenshots files are open because trial users must see
+   the bug evidence of their runs. */
+const PUBLIC_API = new Set([
+  '/api/login',
+  '/api/logout',
+  '/api/auth/check',
+  '/api/auth/google',
+  '/api/auth/google/callback',
+  '/api/auth/github',
+  '/api/auth/github/callback',
+  '/api/trial',
+  '/api/billing/request',
+  /* free-trial product surface (license enforced inside /api/start) */
+  '/api/state',
+  '/api/events',
+  '/api/start',
+  '/api/stop',
+  '/api/report.pdf',
+  '/api/explain-report',
+  '/api/dev-report',
+  '/api/assistant',
+  '/api/mobile/app',
+  '/api/mobile/devices'
+]);
+const deny = (res, p) => (p.startsWith('/api/') ? res.status(401).json({ error: 'Not signed in.' }) : res.status(401).send('Not signed in.'));
+app.use((req, res, next) => {
+  const p = req.path || req.url.split('?')[0];
+  if (p.startsWith('/screenshots')) return next(); // trial users need bug evidence too
+  if (!p.startsWith('/api/') || PUBLIC_API.has(p)) return next();
+  isValidSession(extractToken(req))
+    .then((sess) => {
+      if (!sess) return deny(res, p);
+      req.authUser = sess; // available to downstream routes
+      next();
+    })
+    .catch(() => deny(res, p));
+});
+
+app.post('/api/login', async (req, res) => {
+  const b = req.body || {};
+  const username = String(b.username || '').trim();
+  const password = String(b.password || '');
+  if (!username || !password) {
+    return res.status(400).json({ error: 'Username and password are required.' });
+  }
+  const ttlSec = Math.floor(SESSION_TTL_MS / 1000);
+
+  /* database mode — Supabase verifies the bcrypt password inside PostgreSQL */
+  if (dbEnabled()) {
+    let user = null;
+    try {
+      user = await verifyLoginDb(username, password);
+    } catch (e) {
+      console.error('[auth] login query failed:', e.message);
+      return res.status(503).json({ error: 'Auth database unreachable — try again shortly.' });
+    }
+    if (!user) return res.status(401).json({ error: 'Incorrect username or password.' });
+    const token = crypto.randomBytes(32).toString('hex');
+    try {
+      await createSessionDb(token, user.id, {
+        userAgent: req.headers['user-agent'] || null,
+        ip: req.ip || null,
+        ttlSec
+      });
+    } catch (e) {
+      console.error('[auth] session write failed:', e.message);
+      return res.status(503).json({ error: 'Auth database unreachable — try again shortly.' });
+    }
+    setSessionCookie(res, token, ttlSec);
+    return res.json({ ok: true, token, username: user.username, plan: user.plan || 'trial' });
+  }
+
+  /* fallback mode — single account from env + in-memory session.
+     The local owner account is effectively the admin → plan 'vip'. */
+  const ok = username === AUTH_USERNAME && password === AUTH_PASSWORD;
+  /* constant-ish small delay on failure to blunt brute-force guessing */
+  const respond = () => {
+    if (!ok) return res.status(401).json({ error: 'Incorrect username or password.' });
+    const token = crypto.randomBytes(32).toString('hex');
+    sessions.set(token, { exp: Date.now() + SESSION_TTL_MS, userId: null, username, email: null, plan: 'vip' });
+    setSessionCookie(res, token, ttlSec);
+    res.json({ ok: true, token, username, plan: 'vip' });
+  };
+  if (ok) return respond();
+  setTimeout(respond, 300);
+});
+
+app.post('/api/logout', async (req, res) => {
+  const t = extractToken(req);
+  if (t) {
+    if (dbEnabled()) {
+      try {
+        await destroySessionDb(t);
+      } catch {
+        /* cookie is cleared below regardless */
+      }
+    } else {
+      sessions.delete(t);
+    }
+  }
+  setSessionCookie(res, '', 0);
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/check', async (req, res) => {
+  const sess = await isValidSession(extractToken(req));
+  if (!sess) return res.status(401).json({ authenticated: false });
+  res.json({ authenticated: true, username: sess.username, plan: sess.plan || 'trial' });
+});
+
+/* ---------- licensing status for the UI (public) ---------- */
+app.get('/api/trial', async (req, res) => {
+  const sess = await isValidSession(extractToken(req));
+  let plan = 'trial';
+  let username = null;
+  let runsUsed = 0;
+  if (sess) {
+    plan = sess.plan || 'trial';
+    username = sess.username;
+    runsUsed = sess.runsUsed || 0;
+    if (sess.email && oauthMemUsers.has(sess.email)) runsUsed = oauthMemUsers.get(sess.email).runs || 0;
+  } else {
+    const t = trialDevices.get(req.deviceId);
+    runsUsed = t ? t.runs : 0;
+  }
+  const unlimited = plan === 'vip' || plan === 'paid';
+  res.json({
+    authenticated: Boolean(sess),
+    anonymous: !sess,
+    username,
+    plan,
+    unlimited,
+    runsUsed,
+    trialLimit: TRIAL_LIMIT,
+    remaining: unlimited ? null : Math.max(0, TRIAL_LIMIT - runsUsed),
+    providers: { google: oauthEnabled('google'), github: oauthEnabled('github') }
+  });
+});
+
+/* ---------- OAuth 2.0 — Google & GitHub ---------- */
+app.get('/api/auth/:provider', (req, res) => {
+  const k = req.params.provider;
+  if ((k !== 'google' && k !== 'github') || !oauthEnabled(k)) {
+    return res.status(501).json({ error: `${k} OAuth is not configured — set ${k.toUpperCase()}_CLIENT_ID and ${k.toUpperCase()}_CLIENT_SECRET in .env.` });
+  }
+  const c = oauthCfg[k];
+  const state = crypto.randomBytes(16).toString('hex');
+  res.cookie(OAUTH_STATE_COOKIE, `${k}.${state}`, { httpOnly: true, sameSite: 'lax', path: '/', maxAge: OAUTH_STATE_TTL_MS });
+  const url = new URL(c.authUrl);
+  url.searchParams.set('client_id', c.id);
+  url.searchParams.set('redirect_uri', `${publicOrigin(req)}/api/auth/${k}/callback`);
+  url.searchParams.set('scope', c.scope);
+  url.searchParams.set('state', state);
+  url.searchParams.set('response_type', 'code');
+  if (k === 'google') url.searchParams.set('prompt', 'select_account');
+  res.redirect(url.toString());
+});
+
+app.get('/api/auth/:provider/callback', async (req, res) => {
+  const k = req.params.provider;
+  if ((k !== 'google' && k !== 'github') || !oauthEnabled(k)) return res.status(400).send('OAuth not configured.');
+  const cookieState = parseCookies(req.headers.cookie || '')[OAUTH_STATE_COOKIE] || '';
+  res.cookie(OAUTH_STATE_COOKIE, '', { httpOnly: true, sameSite: 'lax', path: '/', maxAge: 0 });
+  if (!req.query.code || cookieState !== `${k}.${req.query.state || ''}`) {
+    return res.status(400).send('Invalid OAuth state — CSRF check failed. Start again from the login page.');
+  }
+  const c = oauthCfg[k];
+  try {
+    const tokenRes = await fetch(c.tokenUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body: new URLSearchParams({
+        client_id: c.id,
+        client_secret: c.secret,
+        code: String(req.query.code),
+        grant_type: 'authorization_code',
+        redirect_uri: `${publicOrigin(req)}/api/auth/${k}/callback`
+      })
+    });
+    const tok = await tokenRes.json();
+    if (!tok.access_token) throw new Error(tok.error_description || tok.error || 'no access_token from provider');
+    const headers = { Authorization: `Bearer ${tok.access_token}`, Accept: 'application/json', 'User-Agent': 'AsaveGuard-QA-Tester' };
+    let email = null;
+    let name = null;
+    if (k === 'google') {
+      const ui = await (await fetch(c.userUrl, { headers })).json();
+      if (!ui.email) throw new Error('Google account has no email');
+      email = ui.email;
+      name = ui.name || null;
+    } else {
+      const ui = await (await fetch(c.userUrl, { headers })).json();
+      name = ui.name || ui.login || null;
+      if (ui.email) {
+        email = ui.email;
+      } else {
+        const em = await (await fetch(c.emailsUrl, { headers })).json();
+        const primary = Array.isArray(em) && (em.find((x) => x.primary && x.verified) || em[0]);
+        if (!primary || !primary.email) throw new Error('GitHub account has no verified email');
+        email = primary.email;
+      }
+    }
+    const user = await upsertOauthUser({ email, name });
+    const token = crypto.randomBytes(32).toString('hex');
+    const ttlSec = Math.floor(SESSION_TTL_MS / 1000);
+    if (dbEnabled()) {
+      await createSessionDb(token, user.id, { userAgent: req.headers['user-agent'] || null, ip: req.ip || null, ttlSec });
+    } else {
+      sessions.set(token, { exp: Date.now() + SESSION_TTL_MS, userId: user.id, username: user.username, email: user.email, plan: user.plan });
+    }
+    setSessionCookie(res, token, ttlSec);
+    res.redirect('/app');
+  } catch (e) {
+    console.error(`[auth] ${k} oauth failed:`, e.message);
+    res.redirect('/login?oauth_error=1');
+  }
+});
+
+/* ---------- billing — paywall upgrade request (login required) ---------- */
+app.post('/api/billing/request', async (req, res) => {
+  const sess = await isValidSession(extractToken(req));
+  if (!sess) return res.status(401).json({ error: 'Sign in first, then request the upgrade.' });
+  let rec = null;
+  if (dbEnabled() && sess.userId) {
+    try {
+      rec = await createPaymentDb(sess.userId, sess.email || `${sess.username}@local`);
+    } catch (e) {
+      console.warn('[billing] payment row failed:', e.message);
+    }
+  }
+  if (!rec) {
+    rec = { id: crypto.randomUUID(), email: sess.email || `${sess.username}@local`, status: 'pending', created_at: new Date().toISOString() };
+    paymentsMem.push(rec);
+  }
+  res.json({ ok: true, payment: rec });
+});
 
 /* ------------------------------------------------------------------ */
 /*  Single-run state (personal tool: one test at a time)               */
@@ -44,6 +530,7 @@ const state = {
   activity: null, // { step, label, url, progress, ts } — "Scanning…" banner state
   found: [], // newest-first "What I Found" discovery events
   lastExplanation: null, // { key: '<target>|<mode>', explanation } — AI summary cached for the PDF report
+  runUserId: null, // app_users.id of the signed-in user who started the current run (DB mode)
   /* ---- additive plugin state ---- */
   techLog: new TechLog(400) // structured technical events for Dev Mode
 };
@@ -178,7 +665,8 @@ app.post('/api/start', async (req, res) => {
     targetType = 'web', // 'web' | 'native'
     chaosExtras = null, // { canaryCycle: bool, faults: 'off'|'503'|'504'|'reset'|'stall'|'corrupt-json', verifyUrl: string, offline: bool }
     native = null, // { appPath?, appId?, platform?, deviceUdid? }
-    browserProxy = null // optional global proxy for the test browser (http(s)://host:port or socks5://host:port)
+    browserProxy = null, // optional global proxy for the test browser (http(s)://host:port or socks5://host:port)
+    securityScan = null // { enabled: bool, activeProbes: bool, fileProbe: bool, urlProbe: bool } — Security Scanner options
   } = req.body || {};
   const isNative = targetType === 'native';
 
@@ -213,8 +701,8 @@ app.post('/api/start', async (req, res) => {
       return res.status(400).json({ error: 'Invalid URL. Example: your-app.com or https://app.com' });
     }
   }
-  if (mode !== 'smoke' && mode !== 'chaos') {
-    return res.status(400).json({ error: 'Mode must be "smoke" or "chaos".' });
+  if (mode !== 'smoke' && mode !== 'chaos' && mode !== 'security') {
+    return res.status(400).json({ error: 'Mode must be "smoke", "chaos", or "security".' });
   }
   if (!isNative && !['both', 'desktop', 'mobile'].includes(viewportMode)) {
     return res.status(400).json({ error: 'viewportMode must be "both", "desktop", or "mobile".' });
@@ -249,6 +737,20 @@ app.post('/api/start', async (req, res) => {
     offline: Boolean(chaosExtras && chaosExtras.offline)
   };
   const wantsProxy = mode === 'chaos' && (extras.faults !== 'off' || isNative);
+
+  /* ---- trial / plan license gate (AFTER validation so a bad request never
+         burns a free run): trial = 3 runs, vip/paid = unlimited ---- */
+  const lic = await resolveLicense(req);
+  state.runUserId = req.authUser?.userId || null; // for test_runs history (DB mode)
+  if (!lic.allowed) {
+    return res.status(402).json({
+      error: `Free trial used up (${lic.runsUsed}/${lic.limit} runs). Sign in and upgrade to keep testing.`,
+      code: 'TRIAL_EXHAUSTED',
+      used: lic.runsUsed,
+      limit: lic.limit,
+      plan: lic.plan
+    });
+  }
 
   // reset run state
   state.status = 'running';
@@ -342,6 +844,22 @@ app.post('/api/start', async (req, res) => {
         headed: Boolean(headed),
         proxyUrl,
         browserProxy: browserProxyOpt,
+        securityScan:
+          mode === 'security'
+            ? {
+                enabled: true, // the Security mode always scans
+                activeProbes: !(securityScan && securityScan.activeProbes === false),
+                fileProbe: !(securityScan && securityScan.fileProbe === false),
+                urlProbe: !(securityScan && securityScan.urlProbe === false)
+              }
+            : securityScan && securityScan.enabled
+            ? {
+                enabled: true,
+                activeProbes: !(securityScan.activeProbes === false),
+                fileProbe: !(securityScan.fileProbe === false),
+                urlProbe: !(securityScan.urlProbe === false)
+              }
+            : null,
         saveCycle: {
           enabled: mode === 'chaos' && extras.canaryCycle,
           faults: extras.faults,
@@ -376,6 +894,18 @@ function onDone(summary) {
   state.status = summary.aborted ? 'idle' : summary.error > 0 ? 'done' : 'done';
   broadcast('stats', state.stats);
   broadcast('status', { status: state.status, finishedAt: state.finishedAt, summary });
+  /* persist run history when the Supabase/Postgres auth store is enabled
+     (best-effort — never breaks the scan pipeline) */
+  if (dbEnabled() && state.target) {
+    recordTestRunSafe({
+      userId: state.runUserId || null,
+      targetUrl: state.target,
+      mode: state.mode,
+      status: summary.aborted ? 'aborted' : 'done',
+      stats: { ...state.stats, startedAt: state.startedAt, finishedAt: state.finishedAt },
+      issues: state.issues
+    });
+  }
 }
 
 app.post('/api/stop', (req, res) => {
@@ -553,7 +1083,12 @@ app.post('/api/explain-report', async (req, res) => {
      absent the env-var behavior is byte-for-byte unchanged */
   const aiCfg = {
     apiKey: typeof b.apiKey === 'string' ? b.apiKey.trim().slice(0, 200) || null : null,
-    baseUrl: typeof b.baseUrl === 'string' ? b.baseUrl.trim().slice(0, 200) || null : null
+    baseUrl: typeof b.baseUrl === 'string' ? b.baseUrl.trim().slice(0, 200) || null : null,
+    /* AI provider selection (Settings popover): 'gemini' | 'openai' | 'auto'.
+       'auto' prefers Gemini 2.5 when a key is available, then falls back. */
+    provider:
+      b.provider === 'gemini' || b.provider === 'openai' || b.provider === 'auto' ? b.provider : 'auto',
+    model: typeof b.model === 'string' ? b.model.trim().slice(0, 60) || null : null
   };
 
   const num = (v) => (Number.isFinite(Number(v)) ? Math.max(0, Math.floor(Number(v))) : 0);
@@ -589,6 +1124,43 @@ app.post('/api/explain-report', async (req, res) => {
   } catch (e) {
     console.error('[explain] unexpected error:', e && e.message ? e.message : e);
     res.status(500).json({ error: 'Failed to generate the AI summary — try again.' });
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/*  AI Assistant — in-app help & usage guide                           */
+/*  Answers questions about AsaveGuard itself from a built-in          */
+/*  knowledge base (AI chain first, local fallback always works).      */
+/* ------------------------------------------------------------------ */
+
+app.post('/api/assistant', async (req, res) => {
+  const b = req.body || {};
+  const question = String(b.question || '').trim().slice(0, 600);
+  if (!question) {
+    return res.status(400).json({ error: 'Please type a question first.' });
+  }
+  const aiCfg = {
+    apiKey: typeof b.apiKey === 'string' ? b.apiKey.trim().slice(0, 200) || null : null,
+    baseUrl: typeof b.baseUrl === 'string' ? b.baseUrl.trim().slice(0, 200) || null : null,
+    provider:
+      b.provider === 'gemini' || b.provider === 'openai' || b.provider === 'auto' ? b.provider : 'auto',
+    model: typeof b.model === 'string' ? b.model.trim().slice(0, 60) || null : null
+  };
+  const appState = state.status
+    ? `status=${state.status}, target=${state.target || 'none'}, mode=${state.mode || 'none'}, issues=${(state.issues || []).length}`
+    : '';
+  try {
+    const reply = await assistantReply({
+      question,
+      history: Array.isArray(b.history) ? b.history : [],
+      language: b.language === 'en' ? 'en' : 'id',
+      aiCfg,
+      appState
+    });
+    res.json(reply);
+  } catch (e) {
+    console.error('[assistant] unexpected error:', e && e.message ? e.message : e);
+    res.status(500).json({ error: 'The assistant could not answer right now — try again.' });
   }
 });
 
@@ -686,9 +1258,10 @@ app.get('/api/report.pdf', async (req, res) => {
 
 app.use('/screenshots', express.static(SHOTS_DIR, { maxAge: 0 }));
 
-if (fs.existsSync(DIST_DIR)) {
-  app.use(express.static(DIST_DIR));
-}
+/* express.static is safe even when DIST_DIR does not exist yet (it just
+   calls next()); registering it unconditionally means a rebuild after
+   startup is picked up without restarting the server. */
+app.use(express.static(DIST_DIR));
 
 app.use((req, res, next) => {
   if (req.method !== 'GET' || req.path.startsWith('/api') || req.path.startsWith('/screenshots')) return next();
@@ -703,4 +1276,19 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(`[AsaveGuard] server running at http://localhost:${PORT}`);
   console.log(`[AsaveGuard] PDF report endpoint: GET /api/report.pdf`);
   console.log(`[AsaveGuard] screenshots saved to ${SHOTS_DIR}`);
+  /* auth mode summary + periodic purge of expired DB sessions */
+  if (dbEnabled()) {
+    console.log('[AsaveGuard] auth: Supabase/PostgreSQL accounts (DATABASE_URL set)');
+    purgeExpiredSessionsDb()
+      .then((n) => console.log(`[AsaveGuard] auth: purged ${n} expired session(s)`))
+      .catch((e) => console.warn('[AsaveGuard] auth: initial purge failed:', e.message));
+    setInterval(() => purgeExpiredSessionsDb().catch(() => {}), 6 * 60 * 60 * 1000).unref();
+  } else {
+    console.log(`[AsaveGuard] auth: single env account ("${AUTH_USERNAME}") + in-memory sessions — set DATABASE_URL for Supabase accounts`);
+  }
+  console.log(`[AsaveGuard] licensing: free trial = ${TRIAL_LIMIT} run(s), VIP emails = ${VIP_EMAILS_DEFAULT.length + vipEnv.size}, OAuth google:${oauthEnabled('google') ? 'on' : 'off'} github:${oauthEnabled('github') ? 'on' : 'off'}`);
+  /* AI provider boot summary (keys masked) — the chain is
+     Gemini → OpenAI-compatible (e.g. Groq) → built-in z-ai → rule-based */
+  const mask = (k) => (k ? `${k.slice(0, 5)}…${k.slice(-4)}` : 'not set');
+  console.log(`[AsaveGuard] AI: Gemini key ${mask(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY)} (model ${process.env.GEMINI_MODEL || 'gemini-3.5-flash'}), OpenAI-compatible key ${mask(process.env.OPENAI_API_KEY)}${process.env.OPENAI_BASE_URL ? ` @ ${process.env.OPENAI_BASE_URL}` : ''}, built-in z-ai fallback always available`);
 });
