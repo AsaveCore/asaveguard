@@ -41,6 +41,10 @@ run_worker_first = true
 
 [vars]
 TRIAL_RUNS = "10"
+# Dev & Admin Console (/dev + /api/dev/*): ONLY this e-mail (or comma-separated
+# list) may open the console and approve payments. Change it to your primary
+# admin Google account, or override with: npx wrangler secret put ADMIN_EMAIL
+ADMIN_EMAIL = "orcap180@gmail.com"
 # Free runs granted ONCE per physical device (FingerprintJS device_id,
 # Supabase RPC claim_device_quota — see docs/supabase-migration-v4-device-quota.sql).
 # Accounts listed in public.vip_emails (dev/VIP) are exempt — unlimited.

@@ -227,6 +227,53 @@ harus mengembalikan 1 baris; kalau emailnya terdaftar di `vip_emails`, kolom
 
 ---
 
+## 10. Dev & Admin Console (/dev) — khusus email admin
+
+Halaman `/dev` adalah konsol internal untuk mengelola aplikasi:
+
+- **4 kartu metrik** — Total Users · Active PRO Users · Pending Payments · Total Scans Run.
+- **Tab Konfirmasi Pembayaran** — tabel `payments` (email, paket, nominal,
+  kode referensi, status, tanggal) + tombol **Approve Pro** per baris pending.
+  Approve memanggil `POST /api/dev/approve-payment` yang menjalankan RPC
+  `approve_payment` (service_role): `payments.status → 'approved'`,
+  `user_quotas` → `pro_monthly`/`pro_yearly` + `quota_remaining = 100` +
+  `expires_at` (+30 hari bulanan / +365 hari tahunan), dan
+  `app_users.plan → 'paid'` (badge PRO langsung aktif tanpa re-login).
+- **Tab Daftar Pengguna** — seluruh akun Free vs 👑 PRO (filter All | Pro Only |
+  Free Only + pencarian email), sisa kuota, dan masa aktif.
+- **Tab Log Audit Keamanan** — 50 pemindaian terbaru dari `scan_audit_logs`
+  (user, target, mode, active probes, consent, IP, hasil gate).
+- **Tab Pengaturan** — dipindah dari ikon gerigi dashboard (AI key, base URL,
+  proxy browser). Ikon gerigi di dashboard kini hilang.
+
+Keamanan akses (Strict Admin Guard):
+
+- Hanya email di var/secret **`ADMIN_EMAIL`** yang boleh membuka `/dev`
+  (default `wrangler.toml`: `orcap180@gmail.com` — ubah sesuai kebutuhan).
+- Pengguna biasa yang membuka `/dev` di-redirect balik ke halaman utama `/`;
+  pengunjung anonim di-redirect ke `/login`.
+- Semua endpoint `/api/dev/*` menjawab 403 untuk non-admin (401 tanpa sesi).
+- Flag admin dicetak di dalam token sesi saat login; sesi lama tetap
+  dikenali lewat pengecekan email di database (cache KV 1 jam).
+
+Langkah aktivasinya:
+
+1. Jalankan migrasi di Supabase SQL Editor (idempoten):
+   `docs/supabase-migration-v7-dev-console.sql` — menambah kolom langganan Pro
+   di `user_quotas` (`plan_type`, `quota_remaining`, `expires_at`), mengizinkan
+   status payments `'approved'`, membuat RPC `approve_payment`, dan
+   memperluas `get_device_quota`.
+2. Pastikan email admin benar (default `orcap180@gmail.com`):
+
+   ```bash
+   npx wrangler secret put ADMIN_EMAIL   # atau ubah [vars] di wrangler.toml
+   ```
+
+3. Login dengan akun Google yang emailnya cocok → tombol kecil
+   **⚙ Dev Console** muncul di kanan atas dashboard → buka `/dev`.
+
+---
+
 ## Yang aktif vs yang belum (fase 1)
 
 | Fitur | Status di Workers |

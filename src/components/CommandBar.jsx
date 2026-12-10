@@ -28,6 +28,7 @@ import {
 } from './icons.jsx';
 import { normalizeUrlInput, loadLS } from '../lib/util.js';
 import { useI18n, LangToggle } from '../lib/i18n.jsx';
+import { navigate } from '../lib/router.js';
 import logoAsav from '../assets/logo-asav.png';
 import RiwayatPanel from './RiwayatPanel.jsx';
 
@@ -1037,104 +1038,24 @@ function Cta({ running, elapsed, canStart, onStart, onStop, probesNeedConsent, c
   );
 }
 
-/* ---------- global settings popover (top bar) ---------- */
-
-function SettingsPopover({ running }) {
-  const ref = useRef(null);
-  const [open, setOpen] = useState(false);
+/* ---------- Dev Console shortcut (admin accounts only) ----------
+   The small Dev Console button in the dashboard header. Rendered only
+   when /api/trial flags the signed-in e-mail as the primary admin
+   (ADMIN_EMAIL) — the /dev page itself is guarded again on the Worker.
+   The old global-settings gear moved to the Dev Console (Settings tab). */
+function DevConsoleButton() {
   const { t } = useI18n();
-  const [aiKey, setAiKey] = useState(() => loadLS('qa-ai-settings', { apiKey: '', baseUrl: '' }).apiKey || '');
-  const [aiBase, setAiBase] = useState(() => loadLS('qa-ai-settings', { apiKey: '', baseUrl: '' }).baseUrl || '');
-  const [proxy, setProxy] = useState(() => loadLS('qa-browser-proxy', ''));
-  usePopoverClose(ref, open, setOpen);
-
-  useEffect(() => {
-    localStorage.setItem('qa-ai-settings', JSON.stringify({ apiKey: aiKey, baseUrl: aiBase }));
-  }, [aiKey, aiBase]);
-  useEffect(() => {
-    localStorage.setItem('qa-browser-proxy', JSON.stringify(proxy));
-  }, [proxy]);
-
-  const field =
-    'w-full rounded-xl border px-3 py-2 text-[12px] outline-none transition-colors placeholder:text-slate-400 focus:ring-2 bg-slate-100/80 border-slate-300 text-slate-900 focus:border-sky-500 focus:ring-sky-500/20 dark:border-white/10 dark:bg-white/[0.05] dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:focus:border-sky-500/70 dark:focus:ring-sky-500/25';
-  const label = 'mb-1 block text-[11px] font-semibold text-slate-500 dark:text-zinc-400';
-
   return (
-    <div className="relative shrink-0" ref={ref}>
-      <button
-        type="button"
-        onClick={() => setOpen((o) => !o)}
-        aria-expanded={open}
-        aria-label={t('bar.settings')}
-        title={t('bar.settings')}
-        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors ${
-          open
-            ? 'border-sky-500/60 bg-sky-500/10 text-sky-600 dark:text-sky-300'
-            : 'border-slate-200 bg-slate-100/80 text-slate-600 hover:text-sky-500 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:text-sky-300'
-        }`}
-      >
-        <GearIcon className="h-4 w-4" />
-      </button>
-
-      {open && (
-        <div className="absolute right-0 top-full z-50 mt-2 w-[330px] max-w-[calc(100vw-28px)] overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl dark:border-white/10 dark:bg-charcoal-800 dark:shadow-glass">
-          <div className="flex items-center justify-between border-b border-slate-200/80 px-4 py-3 dark:border-white/[0.06]">
-            <p className="flex items-center gap-2 text-[13px] font-bold text-zinc-800 dark:text-zinc-100">
-              <GearIcon className="h-4 w-4 text-sky-500" />
-              {t('bar.settings')}
-            </p>
-            <button
-              type="button"
-              onClick={() => setOpen(false)}
-              className="rounded-lg p-1 text-slate-400 transition-colors hover:text-slate-600 dark:hover:text-zinc-200"
-              aria-label={t('common.close')}
-            >
-              <XIcon className="h-4 w-4" />
-            </button>
-          </div>
-          <div className="space-y-3 px-4 py-3.5">
-            <div>
-              <label className={label}>{t('bar.aiKey')}</label>
-              <input
-                type="password"
-                className={field}
-                placeholder="sk-… (OpenAI-compatible)"
-                autoComplete="off"
-                value={aiKey}
-                onChange={(e) => setAiKey(e.target.value)}
-              />
-            </div>
-            <div>
-              <label className={label}>{t('bar.aiBase')}</label>
-              <input
-                type="text"
-                className={field}
-                placeholder="https://api.openai.com/v1"
-                autoComplete="off"
-                spellCheck={false}
-                value={aiBase}
-                onChange={(e) => setAiBase(e.target.value)}
-              />
-            </div>
-            <div>
-              <label className={label}>{t('bar.proxy')}</label>
-              <input
-                type="text"
-                className={field}
-                placeholder="http://127.0.0.1:8080 or socks5://…"
-                autoComplete="off"
-                spellCheck={false}
-                value={proxy}
-                onChange={(e) => setProxy(e.target.value)}
-              />
-            </div>
-            <p className="text-[10.5px] leading-snug text-slate-500 dark:text-zinc-500">
-              {t('bar.settingsNote')}
-            </p>
-          </div>
-        </div>
-      )}
-    </div>
+    <button
+      type="button"
+      onClick={() => navigate('/dev')}
+      aria-label={t('bar.devConsole')}
+      title={t('bar.devConsoleTitle')}
+      className="flex h-9 shrink-0 items-center gap-1.5 rounded-full border border-violet-500/40 bg-violet-500/10 px-2.5 text-[11px] font-bold text-violet-600 transition-colors hover:bg-violet-500/20 dark:text-violet-300"
+    >
+      <GearIcon className="h-3.5 w-3.5" />
+      <span className="hidden md:inline">{t('bar.devConsole')}</span>
+    </button>
   );
 }
 
@@ -1517,7 +1438,7 @@ export default function CommandBar({
             <TrialBadge me={me} license={license} onOpenUpgrade={onOpenUpgrade} />
             <LangToggle />
             <ThemeToggle theme={theme} onToggleTheme={onToggleTheme} />
-            <SettingsPopover running={running} />
+            {license && license.admin && <DevConsoleButton />}
             <AvatarMenu
               history={history}
               removeFromHistory={removeFromHistory}

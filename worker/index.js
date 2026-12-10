@@ -20,6 +20,11 @@
 /*    POST /api/assistant        local knowledge-base assistant EN/ID   */
 /*    GET  /api/mobile/devices   Appium probe (not available here)      */
 /*    POST /api/mobile/app       native module placeholder              */
+/*    GET  /api/dev/overview     Dev Console metric cards (ADMIN ONLY)  */
+/*    GET  /api/dev/payments     Dev Console: upgrade requests (ADMIN)  */
+/*    POST /api/dev/approve-payment  activate Pro for a ref code (ADMIN)*/
+/*    GET  /api/dev/users        Dev Console: Free vs Pro list (ADMIN)  */
+/*    GET  /api/dev/audit-logs   Dev Console: 50 latest scans (ADMIN)   */
 /*    GET  /api/auth/google|github     → OAuth sign-in                   */
 /*        (direct: wrangler secrets · or via the Supabase OAuth bridge)  */
 /*                                                                      */
@@ -214,6 +219,17 @@ function config(env) {
       ...String(env.DEV_EMAILS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
       String(env.AUTH_USERNAME || 'admin').trim().toLowerCase()
     ]),
+    /* Dev & Admin Console (/dev + /api/dev/*): ONLY the primary admin
+       e-mail(s) listed in the ADMIN_EMAIL var/secret may open it — everyone
+       else is redirected back to the main page. Comma-separated for teams.
+       Set once:  npx wrangler secret put ADMIN_EMAIL   (or [vars] in
+       wrangler.toml). Default: the Cloudflare account owner e-mail. */
+    ADMIN: new Set(
+      String(env.ADMIN_EMAIL || 'orcap180@gmail.com')
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean)
+    ),
     VIP: new Set([...VIP_EMAILS_DEFAULT, ...String(env.VIP_EMAILS || '').split(',').map((s) => s.trim()).filter(Boolean)]),
     /* OAuth 2.0 (Google & GitHub) — enable by setting these as Wrangler
        secrets (npx wrangler secret put GOOGLE_CLIENT_ID …, see
@@ -290,8 +306,10 @@ async function verifyLoginSb(sb, username, password) {
   return Array.isArray(rows) && rows.length ? rows[0] : null;
 }
 
-/* PostgREST table helper — for operations that do not fit a stored RPC */
-async function sbRest(sb, path, { method = 'GET', body = null } = {}) {
+/* PostgREST table helper — for operations that do not fit a stored RPC.
+   `prefer` overrides the default Prefer header (e.g. 'resolution=merge-duplicates'
+   for upsert-by-PK inserts used by the Dev Console REST fallback). */
+async function sbRest(sb, path, { method = 'GET', body = null, prefer = null } = {}) {
   const res = await fetch(`${sb.url}/rest/v1/${path}`, {
     method,
     headers: {
@@ -299,7 +317,7 @@ async function sbRest(sb, path, { method = 'GET', body = null } = {}) {
       Authorization: `Bearer ${sb.key}`,
       'Content-Type': 'application/json',
       Accept: 'application/json',
-      Prefer: 'return=representation'
+      Prefer: prefer || 'return=representation'
     },
     body: body === null ? undefined : JSON.stringify(body)
   });
@@ -309,6 +327,27 @@ async function sbRest(sb, path, { method = 'GET', body = null } = {}) {
   }
   const text = (await res.text().catch(() => '')).trim();
   return text ? JSON.parse(text) : [];
+}
+
+/* Exact row count via PostgREST `Prefer: count=exact` (Content-Range header)
+   — used by the Dev Console overview cards without fetching every row. */
+async function sbCount(sb, path) {
+  const res = await fetch(`${sb.url}/rest/v1/${path}`, {
+    headers: {
+      apikey: sb.key,
+      Authorization: `Bearer ${sb.key}`,
+      Accept: 'application/json',
+      Prefer: 'count=exact',
+      Range: '0-0'
+    }
+  });
+  if (!res.ok) {
+    const detail = (await res.text().catch(() => '')).slice(0, 160);
+    throw new Error(`Supabase COUNT /${path.split('?')[0]} → HTTP ${res.status} ${detail}`);
+  }
+  const range = res.headers.get('content-range') || '';
+  const m = range.match(/\/(\d+)\s*$/);
+  return m ? parseInt(m[1], 10) : 0;
 }
 
 /* ---- Security Audit Log: append-only compliance trail (migration v6) ----
@@ -528,13 +567,59 @@ async function upsertOauthUser(st, cfg, { email, name }) {
 /*  Stateless session tokens: v1.<payload>.<hmac>                        */
 /* -------------------------------------------------------------------- */
 
-async function createSessionToken(cfg, username, plan, dev = false) {
+async function createSessionToken(cfg, username, plan, dev = false, admin = false) {
   const key = await hmacKey(cfg.SESSION_SECRET);
-  const payload = { u: username, p: plan, d: dev ? 1 : 0, iat: Date.now(), exp: Date.now() + SESSION_TTL * 1000 };
+  const payload = {
+    u: username,
+    p: plan,
+    d: dev ? 1 : 0,
+    a: admin ? 1 : 0, // Dev & Admin Console flag (ADMIN_EMAIL match)
+    iat: Date.now(),
+    exp: Date.now() + SESSION_TTL * 1000
+  };
   const body = b64urlJson(payload);
   const sig = await hmacSign(key, body);
   return `v1.${body}.${sig}`;
 }
+
+/* ---- Strict Admin Guard (Dev & Admin Console) ------------------------
+   /dev and every /api/dev/* endpoint answer ONLY to the primary admin
+   e-mail (ADMIN_EMAIL var/secret). The flag is minted into the session
+   token at login time (a=1); sessions issued before the flag existed get
+   a one-time DB lookup (username → app_users.email) cached for an hour
+   in KV. DB failure fails CLOSED (admin temporarily locked out). */
+async function isAdminSession(cfg, st, session) {
+  if (!session) return false;
+  if (session.a === 1) return true;
+  const u = String(session.u || '').toLowerCase();
+  if (!u || !cfg.SUPABASE) return false;
+  try {
+    const cached = await st.get(`adminflag:${u}`);
+    if (cached === '1') return true;
+    if (cached === '0') return false;
+  } catch {
+    /* cache unavailable → straight to the DB check */
+  }
+  let admin = false;
+  try {
+    const rows = await sbRest(cfg.SUPABASE, `app_users?select=email&username=eq.${encodeURIComponent(session.u)}`);
+    const email = Array.isArray(rows) && rows[0] ? String(rows[0].email || '').toLowerCase() : '';
+    admin = Boolean(email && cfg.ADMIN.has(email));
+  } catch (e) {
+    log('warn', `admin guard: lookup failed: ${e && e.message ? e.message : e}`);
+    admin = false; // fail closed
+  }
+  try {
+    await st.put(`adminflag:${u}`, admin ? '1' : '0', 3600); // 1-hour cache
+  } catch {
+    /* non-fatal */
+  }
+  return admin;
+}
+
+/* small helper for the admin email → flag minted at login */
+const isAdminEmail = (cfg, email, username) =>
+  cfg.ADMIN.has(String(email || '').toLowerCase()) || cfg.ADMIN.has(String(username || '').toLowerCase());
 
 async function readSessionToken(cfg, token) {
   if (!token || !token.startsWith('v1.')) return null;
@@ -583,7 +668,57 @@ async function trialInfo(request, env, cfg, st) {
   let used = parseInt((await st.get(counterKey)) || '0', 10) || 0;
 
   const authenticated = Boolean(session);
-  const plan = session ? session.p : 'trial';
+  /* Plan refresh: read the CURRENT plan from the DB instead of the stale
+     snapshot minted into the session token — an admin approval in the Dev
+     Console (approve-payment) activates PRO instantly, no re-login needed.
+     Falls back to the token plan when Supabase is off or unreachable. */
+  let plan = session ? session.p : 'trial';
+  let dbUserId = null;
+  if (authenticated && cfg.SUPABASE) {
+    try {
+      const rows = await sbRest(
+        cfg.SUPABASE,
+        `app_users?select=id,plan&username=eq.${encodeURIComponent(session.u)}`
+      );
+      const dbUser = Array.isArray(rows) && rows[0] ? rows[0] : null;
+      if (dbUser) {
+        dbUserId = dbUser.id || null;
+        const dbPlan = String(dbUser.plan || '').toLowerCase();
+        if (dbPlan) plan = dbPlan;
+      }
+    } catch {
+      /* DB hiccup → keep the token plan */
+    }
+  }
+
+  /* Lazy Pro expiry (migration v7): a pro_monthly/pro_yearly subscription
+     whose expires_at has passed is downgraded back to the free trial the
+     next time this account loads its licensing info. */
+  if (authenticated && plan === 'paid' && cfg.SUPABASE) {
+    try {
+      const rows = await sbRpc(cfg.SUPABASE, 'get_device_quota', { p_username: session.u });
+      const row = Array.isArray(rows) && rows[0] ? rows[0] : null;
+      const pt = row && row.plan_type ? String(row.plan_type) : '';
+      const exp = row && row.expires_at ? Date.parse(row.expires_at) : NaN;
+      if (pt.startsWith('pro') && Number.isFinite(exp) && exp < Date.now()) {
+        await sbRest(cfg.SUPABASE, `app_users?username=eq.${encodeURIComponent(session.u)}`, {
+          method: 'PATCH',
+          body: { plan: 'trial' }
+        });
+        if (dbUserId) {
+          await sbRest(cfg.SUPABASE, `user_quotas?user_id=eq.${encodeURIComponent(dbUserId)}`, {
+            method: 'PATCH',
+            body: { plan_type: 'free' }
+          }).catch(() => {});
+        }
+        plan = 'trial';
+        log('ok', `Pro subscription expired → downgraded to trial: ${session.u}`);
+      }
+    } catch {
+      /* migration v7 not applied yet → skip the lazy expiry */
+    }
+  }
+
   const unlimited = authenticated && (plan === 'vip' || plan === 'paid');
 
   /* Device-quota mode (Supabase + migration v4): the signed-in account's
@@ -617,6 +752,7 @@ async function trialInfo(request, env, cfg, st) {
       username: session ? session.u : null,
       plan,
       dev: authenticated ? isDevSession(cfg, session) : false,
+      admin: authenticated ? await isAdminSession(cfg, st, session) : false,
       unlimited,
       runsUsed: used,
       trialLimit,
@@ -816,7 +952,13 @@ async function handleApi(request, env, cfg, st, path, ctx) {
     /* 200 even when anonymous — avoids the browser console 401 noise */
     const session = await getSession(request, cfg);
     if (!session) return json({ authenticated: false });
-    return json({ authenticated: true, username: session.u, plan: session.p, dev: isDevSession(cfg, session) });
+    return json({
+      authenticated: true,
+      username: session.u,
+      plan: session.p,
+      dev: isDevSession(cfg, session),
+      admin: await isAdminSession(cfg, st, session)
+    });
   }
 
   if (path === '/api/login' && method === 'POST') {
@@ -849,8 +991,9 @@ async function handleApi(request, env, cfg, st, path, ctx) {
             (email && cfg.DEV.has(String(email).toLowerCase())) ||
             cfg.DEV.has(String(dbUser.username || '').toLowerCase())
           );
+          const admin = isAdminEmail(cfg, email, dbUser.username);
           await appendActLog(st, dbUser.username, 'login.password', email || dbUser.username);
-          const token = await createSessionToken(cfg, dbUser.username, plan, dev);
+          const token = await createSessionToken(cfg, dbUser.username, plan, dev, admin);
           log('ok', `Signed in (db): ${dbUser.username} (${plan})`);
           return json(
             { ok: true, token, username: dbUser.username, plan },
@@ -872,7 +1015,8 @@ async function handleApi(request, env, cfg, st, path, ctx) {
     }
     const plan = 'vip'; // env account — VIP parity with the Node.js fallback mode
     await appendActLog(st, username, 'login.password', `${username} (env)`);
-    const token = await createSessionToken(cfg, username, plan, true); // env account = dev
+    // env account = dev AND admin (the owner credentials)
+    const token = await createSessionToken(cfg, username, plan, true, true);
     log('ok', `Signed in: ${username} (vip)`);
     return json(
       { ok: true, token, username, plan },
@@ -1290,6 +1434,229 @@ async function handleApi(request, env, cfg, st, path, ctx) {
     return json({ logs: entries, retentionDays: ACT_RETENTION_DAYS, persistent: Boolean(st.persistent) });
   }
 
+  /* ==================================================================== */
+  /*  DEV & ADMIN CONSOLE — /api/dev/*  (Strict Admin Guard)               */
+  /*                                                                        */
+  /*  Every endpoint below answers ONLY to the primary admin e-mail         */
+  /*  (ADMIN_EMAIL var/secret — see config().ADMIN). Everyone else gets     */
+  /*  403; anonymous gets 401. All data flows through the service_role      */
+  /*  Supabase key (server-side only — the browser never sees the key).     */
+  /*                                                                        */
+  /*    GET  /api/dev/overview       4 metric cards (users/pro/pending/scans)*/
+  /*    GET  /api/dev/payments       upgrade requests (payments table)       */
+  /*    POST /api/dev/approve-payment {reference_code} → activate Pro        */
+  /*    GET  /api/dev/users          all accounts Free vs Pro                */
+  /*    GET  /api/dev/audit-logs     50 latest scan_audit_logs rows          */
+  /* ==================================================================== */
+  if (path === '/api/dev' || path.startsWith('/api/dev/')) {
+    const session = await getSession(request, cfg);
+    if (!session) return errResp('Sign in required.', 401);
+    if (!(await isAdminSession(cfg, st, session))) {
+      log('warn', `DEV CONSOLE: admin guard refused ${session.u} → ${path}`);
+      return errResp(
+        'Admin access required — the Dev Console is restricted to the primary admin e-mail.',
+        403
+      );
+    }
+    if (!cfg.SUPABASE) {
+      return errResp('Account database is not configured — Dev Console unavailable.', 503);
+    }
+
+    /* a user is "Pro" when their plan badge is paid/VIP or their
+       user_quotas subscription (migration v7) is pro_* and not expired */
+    const isProUser = (u) => {
+      const plan = String(u.plan || '').toLowerCase();
+      if (plan === 'vip' || plan === 'paid') return true;
+      const q = Array.isArray(u.user_quotas) ? u.user_quotas[0] : u.user_quotas;
+      const pt = q && q.plan_type ? String(q.plan_type) : '';
+      if (!pt.startsWith('pro')) return false;
+      const exp = q.expires_at ? Date.parse(q.expires_at) : NaN;
+      return !Number.isFinite(exp) || exp > Date.now();
+    };
+
+    if (path === '/api/dev/overview' && method === 'GET') {
+      /* 4 metric cards — each metric survives a missing table (null) */
+      const [totalUsers, pendingPayments, totalScans, userRows] = await Promise.all([
+        sbCount(cfg.SUPABASE, 'app_users?select=id').catch(() => null),
+        sbCount(cfg.SUPABASE, 'payments?select=id&status=eq.pending').catch(() => null),
+        sbCount(cfg.SUPABASE, 'scan_audit_logs?select=id').catch(() => null),
+        sbRest(
+          cfg.SUPABASE,
+          'app_users?select=id,plan,user_quotas(plan_type,quota_remaining,quota,expires_at,status)&limit=2000'
+        ).catch(() => [])
+      ]);
+      const proUsers = Array.isArray(userRows) ? userRows.filter(isProUser).length : 0;
+      return json({
+        ok: true,
+        total_users: totalUsers,
+        pro_users: proUsers,
+        pending_payments: pendingPayments,
+        total_scans: totalScans,
+        server_time: new Date().toISOString()
+      });
+    }
+
+    if (path === '/api/dev/payments' && method === 'GET') {
+      try {
+        const rows = await sbRest(
+          cfg.SUPABASE,
+          'payments?select=id,user_id,email,plan_type,amount,reference_code,status,created_at,verified_at&order=created_at.desc&limit=200'
+        );
+        return json({ ok: true, payments: Array.isArray(rows) ? rows : [] });
+      } catch (e) {
+        const msg = String(e && e.message ? e.message : e);
+        if (msg.includes('42P01')) {
+          return errResp('Payments table missing — run docs/supabase-migration-v5-payments.sql first.', 503);
+        }
+        return errResp(`Could not load payments: ${msg.slice(0, 140)}`, 503);
+      }
+    }
+
+    if (path === '/api/dev/approve-payment' && method === 'POST') {
+      let body = {};
+      try {
+        body = await request.json();
+      } catch {
+        /* invalid JSON */
+      }
+      const ref = String(body.reference_code || body.ref || '').trim().toUpperCase();
+      if (!ref) return errResp('reference_code is required.', 400);
+
+      /* primary path: the atomic RPC (migration v7) — payments → approved,
+         user_quotas → pro_monthly/pro_yearly + quota 100 + expiry,
+         app_users.plan → 'paid' */
+      try {
+        const res = await sbRpc(cfg.SUPABASE, 'approve_payment', { p_reference_code: ref });
+        const row = Array.isArray(res) && res[0] ? res[0] : null;
+        if (!row) throw new Error('approve_payment returned no row');
+        if (!row.ok) return errResp(String(row.message || 'Approve failed.'), 404);
+        await appendActLog(st, session.u, 'dev.approve_payment', `${ref} → ${row.plan_type || 'pro'}`);
+        log('ok', `DEV CONSOLE: ${session.u} approved payment ${ref} (${row.plan_type})`);
+        return json({
+          ok: true,
+          reference_code: ref,
+          email: row.email || null,
+          plan_type: row.plan_type || null,
+          expires_at: row.expires_at || null,
+          message: String(row.message || 'approved')
+        });
+      } catch (e) {
+        const msg = String(e && e.message ? e.message : e);
+        if (!/42P01|42883|PGRST202|not found/i.test(msg)) {
+          return errResp(`Approve failed: ${msg.slice(0, 160)}`, 503);
+        }
+        /* RPC missing → migration v7 not applied → REST fallback below */
+      }
+
+      /* fallback: same result via PostgREST (non-atomic but correct) */
+      try {
+        const rows = await sbRest(
+          cfg.SUPABASE,
+          `payments?select=id,user_id,email,plan_type,amount,status&reference_code=eq.${encodeURIComponent(ref)}`
+        );
+        const pay = Array.isArray(rows) && rows[0] ? rows[0] : null;
+        if (!pay) return errResp('Payment reference not found.', 404);
+        if (pay.status === 'pending') {
+          await sbRest(cfg.SUPABASE, `payments?id=eq.${pay.id}`, {
+            method: 'PATCH',
+            body: { status: 'approved', verified_at: new Date().toISOString() }
+          });
+        }
+        const planType = pay.plan_type === 'yearly' ? 'pro_yearly' : 'pro_monthly';
+        const days = pay.plan_type === 'yearly' ? 365 : 30;
+        const expiresAt = new Date(Date.now() + days * 24 * 3600 * 1000).toISOString();
+        await sbRest(cfg.SUPABASE, 'user_quotas', {
+          method: 'POST',
+          prefer: 'resolution=merge-duplicates',
+          body: {
+            user_id: pay.user_id,
+            quota: 100,
+            quota_remaining: 100,
+            plan_type: planType,
+            expires_at: expiresAt,
+            status: 'active',
+            granted_at: new Date().toISOString(),
+            updated_at: new Date().toISOString()
+          }
+        });
+        await sbRest(cfg.SUPABASE, `app_users?id=eq.${pay.user_id}`, {
+          method: 'PATCH',
+          body: { plan: 'paid' }
+        });
+        await appendActLog(st, session.u, 'dev.approve_payment', `${ref} → ${planType} (REST fallback)`);
+        log('ok', `DEV CONSOLE: ${session.u} approved payment ${ref} (${planType}, REST fallback)`);
+        return json({
+          ok: true,
+          reference_code: ref,
+          email: pay.email || null,
+          plan_type: planType,
+          expires_at: expiresAt,
+          message: 'approved'
+        });
+      } catch (e) {
+        const msg = String(e && e.message ? e.message : e);
+        if (msg.includes('42P01')) {
+          return errResp(
+            'Dev Console tables missing — run docs/supabase-migration-v7-dev-console.sql in Supabase first.',
+            503
+          );
+        }
+        return errResp(`Approve failed: ${msg.slice(0, 160)}`, 503);
+      }
+    }
+
+    if (path === '/api/dev/users' && method === 'GET') {
+      try {
+        const rows = await sbRest(
+          cfg.SUPABASE,
+          'app_users?select=id,username,email,plan,runs_used,created_at,last_login_at,user_quotas(plan_type,quota_remaining,quota,expires_at,status)&order=created_at.desc&limit=2000'
+        );
+        const users = (Array.isArray(rows) ? rows : []).map((u) => {
+          const q = Array.isArray(u.user_quotas) ? u.user_quotas[0] : u.user_quotas || null;
+          return {
+            id: u.id,
+            username: u.username,
+            email: u.email,
+            plan: u.plan,
+            runs_used: u.runs_used,
+            created_at: u.created_at,
+            last_login_at: u.last_login_at,
+            quota: q ? q.quota : null,
+            quota_remaining: q && q.quota_remaining != null ? q.quota_remaining : q ? q.quota : null,
+            plan_type: q ? q.plan_type || 'free' : 'free',
+            quota_status: q ? q.status : null,
+            expires_at: q ? q.expires_at : null,
+            pro: isProUser(u)
+          };
+        });
+        return json({ ok: true, users });
+      } catch (e) {
+        return errResp(`Could not load users: ${String(e && e.message ? e.message : e).slice(0, 140)}`, 503);
+      }
+    }
+
+    if (path === '/api/dev/audit-logs' && method === 'GET') {
+      try {
+        const rows = await sbRest(
+          cfg.SUPABASE,
+          'scan_audit_logs?select=id,user_email,target_url,scan_mode,active_probes_enabled,ownership_consent_accepted,ip_address,block_reason,created_at&order=created_at.desc&limit=50'
+        );
+        return json({ ok: true, logs: Array.isArray(rows) ? rows : [] });
+      } catch (e) {
+        const msg = String(e && e.message ? e.message : e);
+        if (msg.includes('42P01')) {
+          return errResp(
+            'scan_audit_logs missing — run docs/supabase-migration-v6-scan-audit-logs.sql first.',
+            503
+          );
+        }
+        return errResp(`Could not load audit logs: ${msg.slice(0, 140)}`, 503);
+      }
+    }
+
+    return errResp('Not found.', 404);
+  }
+
   /* ---- device fingerprinting: claim the free quota ONCE per device ----
      POST /api/claim-free-quota { user_id?, email?, device_id }
      • device_id comes from FingerprintJS (frontend, localStorage backup)
@@ -1590,7 +1957,8 @@ async function handleApi(request, env, cfg, st, path, ctx) {
         cfg,
         user.username,
         user.plan,
-        cfg.DEV.has(String(email).toLowerCase()) || cfg.DEV.has(String(user.username || '').toLowerCase())
+        cfg.DEV.has(String(email).toLowerCase()) || cfg.DEV.has(String(user.username || '').toLowerCase()),
+        isAdminEmail(cfg, email, user.username)
       );
       log('ok', `Signed in via ${k}: ${email} (${user.plan})`);
       return redirect(`${pub}/app`, [cookieHeader(SESSION_COOKIE, token, SESSION_TTL), clearState]);
@@ -1642,6 +2010,20 @@ export default {
       const session = await getSession(request, cfg);
       if (!session) {
         return Response.redirect(publicOrigin(request, u, cfg) + '/login', 302);
+      }
+    }
+
+    /* /dev — Dev & Admin Console page (Strict Admin Guard). Anonymous
+       visitors go to /login; signed-in NON-admin users are redirected
+       straight back to the main page (/). Only the ADMIN_EMAIL match
+       gets the console HTML at all. */
+    if (pathname === '/dev' || pathname.startsWith('/dev/')) {
+      const session = await getSession(request, cfg);
+      if (!session) {
+        return Response.redirect(publicOrigin(request, u, cfg) + '/login', 302);
+      }
+      if (!(await isAdminSession(cfg, st, session))) {
+        return Response.redirect(publicOrigin(request, u, cfg) + '/', 302);
       }
     }
 
