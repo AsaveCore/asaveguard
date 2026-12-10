@@ -38,11 +38,12 @@ import RiwayatPanel from './RiwayatPanel.jsx';
 /*               row 2: Smoke/Chaos + viewport + scenario popovers     */
 /* ------------------------------------------------------------------ */
 
+/* Workers edition: desktop + mobile web viewports only — native (.apk/.ipa)
+   testing lives in the Node.js edition, so no Native App button here. */
 const VIEWPORTS = [
   { id: 'both', key: 'vp.both' },
   { id: 'desktop', key: 'vp.desktop', Icon: MonitorIcon },
-  { id: 'mobile', key: 'vp.mobile', Icon: PhoneIcon },
-  { id: 'native', key: 'vp.native', Icon: NativeAppIcon }
+  { id: 'mobile', key: 'vp.mobile', Icon: PhoneIcon }
 ];
 
 /* ---------- licensing badge (trial / VIP / PRO) ---------- */

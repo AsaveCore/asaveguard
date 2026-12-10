@@ -14,7 +14,8 @@
 /*    POST /api/explain-report   rule-based plain-language summary      */
 /*    GET  /api/dev-report       placeholder (no engine results yet)    */
 /*    GET  /api/report.pdf       placeholder (no engine results yet)    */
-/*    POST /api/billing/request  upgrade request → KV (session needed)  */
+/*    POST /api/billing/request  upgrade request → payments table        */
+/*    GET  /api/billing/request   pending upgrade request (modal reopen) */
 /*    POST /api/assistant        local knowledge-base assistant EN/ID   */
 /*    GET  /api/mobile/devices   Appium probe (not available here)      */
 /*    POST /api/mobile/app       native module placeholder              */
@@ -58,6 +59,20 @@ const AVATAR_MAX_LEN = 200_000;
 /* Free-run quota granted ONCE per physical device (FingerprintJS device_id):
    switching accounts on the same device can never mint a new free quota. */
 const DEVICE_ID_RE = /^[!-~]{8,200}$/; // printable ASCII, 8–200 chars
+
+/* ---- billing (upgrade) plans — Workers edition pricing ----------------
+   monthly : Rp 100.000 → 100 AI test runs / month (Rp 1.000 / run)
+   yearly  : Rp 900.000 → 100 AI test runs / month (total 1.200 / year) */
+const PLAN_AMOUNTS = { monthly: 100000, yearly: 900000 };
+
+/* 8-character payment reference code — unambiguous alphabet (no 0/O, 1/I)
+   so the admin can read it out loud over WhatsApp without confusion. */
+const REF_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+function makeReferenceCode() {
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  return [...bytes].map((b) => REF_ALPHABET[b % REF_ALPHABET.length]).join('');
+}
 
 /* Origins allowed to call the device-quota endpoint cross-origin (CORS).
    Same-origin SPA requests never need it, but Android WebView builds and
@@ -173,7 +188,7 @@ function config(env) {
        app_users table as the Node.js edition. URL is a var; the key is a
        secret (service_role). Absent → the worker keeps its local fallback. */
     SUPABASE: supabaseCfg(env),
-    TRIAL_RUNS: Math.max(0, parseInt(env.TRIAL_RUNS || '6', 10) || 6),
+    TRIAL_RUNS: Math.max(0, parseInt(env.TRIAL_RUNS || '10', 10) || 10),
     /* free runs granted once per physical device (see user_quotas) */
     FREE_DEVICE_QUOTA: Math.max(0, parseInt(env.DEVICE_FREE_QUOTA || '10', 10) || 10),
     /* Dev accounts: DEV_EMAILS var ∪ default owner list ∪ the primary
@@ -718,7 +733,7 @@ const KB = {
       { keys: ['unreachable', 'timeout', 'tidak bisa dibuka'], a: 'Target unreachable berarti URL target tidak bisa dibuka dalam batas waktu. Pastikan URL lengkap dengan http:// atau https:// lalu coba lagi.' },
       { keys: ['pdf', 'laporan', 'report', 'unduh', 'download'], a: 'Selesaikan satu tes, lalu klik "Download PDF" di kartu AI Summary. PDF memuat skor QA, statistik, temuan + screenshot, dan saran perbaikan.' },
       { keys: ['aman', 'produksi', 'merusak', 'bahaya'], a: 'Probe didesain aman: SQLi hanya tautologi SELECT tanpa DROP/DELETE, payload XSS tidak destruktif. Gunakan akun tes dan uji di staging bila memungkinkan.' },
-      { keys: ['trial', 'gratis', 'kuota', 'limit', 'bayar', 'harga'], a: 'Plan trial memberi 6 run gratis per akun setelah login. Email VIP terdaftar gratis selamanya. Akun admin bawaan berplan VIP.' },
+      { keys: ['trial', 'gratis', 'kuota', 'limit', 'bayar', 'harga'], a: 'Plan trial memberi 10 run gratis per akun setelah login. Email VIP terdaftar gratis selamanya. Akun admin bawaan berplan VIP.' },
       { keys: ['worker', 'cloudflare', 'engine', 'playwright'], a: 'Edisi Workers menyajikan UI + API di jaringan global Cloudflare. Engine Playwright tidak bisa berjalan di serverless — gunakan edisi Node.js (`npm start`) untuk menjalankan tes penuh.' },
       { keys: ['auto-login', 'login', 'kredensial'], a: 'Auto-Login mengisi form login target otomatis sebelum crawl. Isi username + password di popover Auto-Login pada bar konfigurasi.' },
       { keys: ['security', 'keamanan', 'sqli', 'xss'], a: 'Security Scan memeriksa header keamanan, cookie, CORS, file sensitif (.env/.git), SQL injection, XSS reflektif, hingga panel admin yang terekspos.' },
@@ -740,7 +755,7 @@ const KB = {
       { keys: ['unreachable', 'timeout'], a: 'Target unreachable means the URL did not respond in time. Make sure the URL includes http:// or https:// and try again.' },
       { keys: ['pdf', 'report', 'download'], a: 'Finish a run first, then click "Download PDF" on the AI Summary card. The PDF contains the QA score, stats, findings + screenshots, and fixes.' },
       { keys: ['safe', 'production', 'dangerous'], a: 'Probes are designed to be safe: SQLi uses SELECT-only tautologies (no DROP/DELETE) and XSS payloads are non-destructive. Still, use a test account and prefer staging.' },
-      { keys: ['trial', 'free', 'quota', 'limit', 'price'], a: 'The trial plan grants 6 free runs per account after sign-in. Listed VIP emails are free forever. The default admin account has the VIP plan.' },
+      { keys: ['trial', 'free', 'quota', 'limit', 'price'], a: 'The trial plan grants 10 free runs per account after sign-in. Listed VIP emails are free forever. The default admin account has the VIP plan.' },
       { keys: ['worker', 'cloudflare', 'engine', 'playwright'], a: 'The Workers edition serves the UI + API from Cloudflare\u2019s global network. Playwright cannot run serverless — use the Node.js edition (`npm start`) for full test runs.' },
       { keys: ['auto-login', 'login', 'credential'], a: 'Auto-Login fills the target app\u2019s login form before crawling. Set the username + password in the Auto-Login popover on the command bar.' },
       { keys: ['security', 'sqli', 'xss'], a: 'Security Scan checks security headers, cookies, CORS, sensitive files (.env/.git), SQL injection, reflected XSS, and exposed admin panels.' },
@@ -880,7 +895,7 @@ async function handleApi(request, env, cfg, st, path) {
     /* the free trial is bound to an account — anonymous calls must sign in */
     const startSession = await getSession(request, cfg);
     if (!startSession) {
-      return errResp('Sign in to start your free trial — 6 free runs per account.', 401);
+      return errResp('Sign in to start your free trial — 10 free runs per account.', 401);
     }
     let body = {};
     try {
@@ -931,13 +946,126 @@ async function handleApi(request, env, cfg, st, path) {
     return errResp('No test results yet — the PDF report is generated by the Node.js edition after a real test run.', 404);
   }
 
-  if (path === '/api/billing/request' && method === 'POST') {
+  /* ---- billing: upgrade request (Pro Bulanan / Pro Tahunan) ----
+     POST /api/billing/request { plan_type: 'monthly' | 'yearly' }
+       → saves user_id, plan_type, amount, a unique 8-char reference_code
+         and status 'pending' into public.payments (migration v5).
+         Idempotent: an existing pending request is returned as-is so the
+         modal never offers a second "send" while one is awaiting check.
+     GET  /api/billing/request → the pending payment (or null) so the modal
+       can show the previous reference code again after a reopen. */
+  if (path === '/api/billing/request' && (method === 'POST' || method === 'GET')) {
     const session = await getSession(request, cfg);
     if (!session) return errResp('Sign in first to request an upgrade.', 401);
+
+    /* resolve the real account from the session — never trust the client */
+    let user = null;
+    if (cfg.SUPABASE) {
+      try {
+        const rows = await sbRest(
+          cfg.SUPABASE,
+          `app_users?select=id,username,email&username=eq.${encodeURIComponent(session.u)}`
+        );
+        user = Array.isArray(rows) && rows[0] ? rows[0] : null;
+      } catch (e) {
+        log('warn', `billing: account lookup failed: ${e && e.message ? e.message : e}`);
+        return errResp('Account database unreachable — try again shortly.', 503);
+      }
+      if (!user || !user.id) return errResp('Account not found in the database.', 404);
+    }
+
+    /* latest pending payment for this account (null when none / table missing) */
+    const loadPending = async () => {
+      try {
+        const rows = await sbRest(
+          cfg.SUPABASE,
+          `payments?select=reference_code,plan_type,amount,status,email,created_at&user_id=eq.${user.id}&status=eq.pending&order=created_at.desc&limit=1`
+        );
+        return Array.isArray(rows) && rows[0] ? rows[0] : null;
+      } catch {
+        return null; /* migration v5 not applied yet → treat as none */
+      }
+    };
+
+    if (method === 'GET') {
+      const pending = cfg.SUPABASE && user ? await loadPending() : null;
+      return json({ ok: true, payment: pending });
+    }
+
+    /* ---- POST ---- */
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {
+      /* invalid JSON */
+    }
+    const planType = String(body.plan_type || '').trim().toLowerCase();
+    if (planType !== 'monthly' && planType !== 'yearly') {
+      return errResp("plan_type must be 'monthly' or 'yearly'.", 400);
+    }
+    const amount = PLAN_AMOUNTS[planType];
+
+    if (cfg.SUPABASE && user) {
+      /* one pending request per account — never a second one */
+      const existing = await loadPending();
+      if (existing) return json({ ok: true, payment: existing, already_pending: true });
+
+      /* insert with a unique 8-char reference (retry on the rare collision) */
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const reference = makeReferenceCode();
+        try {
+          const ins = await sbRest(cfg.SUPABASE, 'payments', {
+            method: 'POST',
+            body: {
+              user_id: user.id,
+              email: user.email || null,
+              plan_type: planType,
+              amount,
+              reference_code: reference,
+              status: 'pending'
+            }
+          });
+          const row = Array.isArray(ins) && ins[0] ? ins[0] : null;
+          const finalRef = row && row.reference_code ? row.reference_code : reference;
+          await appendActLog(st, session.u, 'billing.request', `${planType} Rp ${amount} — ref ${finalRef}`);
+          log('ok', `Upgrade request saved: ${session.u} → ${planType} (Rp ${amount}, ref ${finalRef})`);
+          return json({
+            ok: true,
+            payment: {
+              reference_code: finalRef,
+              plan_type: planType,
+              amount,
+              status: 'pending',
+              email: user.email || null
+            }
+          });
+        } catch (e) {
+          const msg = String(e && e.message ? e.message : e);
+          if (msg.includes('23505')) continue; /* reference_code collision — regenerate */
+          if (msg.includes('42P01')) {
+            return errResp(
+              'Payments table is missing — run docs/supabase-migration-v5-payments.sql in the Supabase SQL editor, then try again.',
+              503
+            );
+          }
+          log('warn', `billing: insert failed: ${msg}`);
+          return errResp('Could not save the payment request — try again shortly.', 503);
+        }
+      }
+      return errResp('Could not allocate a unique reference code — try again.', 503);
+    }
+
+    /* KV fallback (no Supabase configured) — keeps the button working */
     const id = crypto.randomUUID();
-    await st.put(`payment:${id}`, JSON.stringify({ id, user: session.u, at: Date.now(), status: 'requested' }));
-    await appendActLog(st, session.u, 'billing.request', null);
-    return json({ ok: true, payment: { id, user: session.u, status: 'requested' } });
+    await st.put(
+      `payment:${id}`,
+      JSON.stringify({ id, user: session.u, plan_type: planType, amount, at: Date.now(), status: 'pending' })
+    );
+    await appendActLog(st, session.u, 'billing.request', `${planType} Rp ${amount}`);
+    return json({
+      ok: true,
+      payment: { reference_code: id.slice(0, 8).toUpperCase(), plan_type: planType, amount, status: 'pending' }
+    });
   }
 
   if (path === '/api/assistant' && method === 'POST') {

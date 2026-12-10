@@ -127,7 +127,11 @@ export default function App() {
   // are remembered in localStorage across sessions.
   const [url, setUrl] = useState(() => loadLS('qa-url', ''));
   const [mode, setMode] = useState(() => loadLS('qa-mode', 'smoke'));
-  const [viewportMode, setViewportMode] = useState(() => loadLS('qa-viewport', 'both'));
+  const [viewportMode, setViewportMode] = useState(() => {
+    const saved = loadLS('qa-viewport', 'both');
+    /* 'native' was removed in the Workers edition — restore gracefully */
+    return saved === 'native' ? 'both' : saved;
+  });
   const [credentials, setCredentials] = useState(() => {
     const saved = loadLS('qa-credentials', { username: '', password: '' });
     return {
@@ -504,7 +508,7 @@ export default function App() {
       <PaywallModal
         open={paywallOpen}
         used={license ? license.runsUsed : undefined}
-        limit={license ? license.trialLimit : 6}
+        limit={license ? license.trialLimit : 10}
         onClose={() => setPaywallOpen(false)}
         onUpgrade={() => {
           setPaywallOpen(false);
