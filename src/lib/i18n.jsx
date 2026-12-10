@@ -357,6 +357,7 @@ const EN = {
   'term.awaiting': 'Awaiting instructions…',
   'term.fillUrl': 'Fill in the Target URL, then press',
   'term.startTest': 'Start Test',
+  'term.scanStart': 'New scan started ({mode}) —',
 
   /* discovery feed */
   'disc.title': 'Element Discovery',
@@ -420,6 +421,7 @@ const EN = {
   'ai.apiKeyPh': 'Gemini API key (AIza…) or OpenAI-compatible key — leave empty to use the server key',
   'ai.settingsNote': '“Auto” uses Google Gemini when a key is set (3.x models work on new API keys; the 2.5 family is closed by Google for new keys), and quietly falls back to the built-in AI. The key is saved only in your browser’s localStorage and sent per-request to the tester server.',
   'ai.typing': 'AI is writing the summary…',
+  'ai.analyzing': 'Analyzing scan results…',
   'ai.source.local': 'Local summary',
   'ai.language': 'Language:',
   'ai.problems': 'Top Issues Found',
@@ -807,6 +809,7 @@ const ID = {
   'term.awaiting': 'Menunggu instruksi…',
   'term.fillUrl': 'Isi URL Target, lalu tekan',
   'term.startTest': 'Mulai Test',
+  'term.scanStart': 'Scan baru dimulai ({mode}) —',
 
   'disc.title': 'Discovery Elemen',
   'disc.subtitle': 'Apa yang ditemukan bot di setiap halaman',
@@ -866,6 +869,7 @@ const ID = {
   'ai.apiKeyPh': 'API key Gemini (AIza…) atau key kompatibel OpenAI — kosongkan untuk memakai key server',
   'ai.settingsNote': '“Otomatis” memakai Google Gemini saat key terisi (model 3.x bekerja di API key baru; keluarga 2.5 sudah ditutup Google untuk key baru), dan diam-diam beralih ke AI bawaan. Key hanya tersimpan di localStorage browser Anda dan dikirim per-request ke server tester.',
   'ai.typing': 'AI sedang menulis ringkasan…',
+  'ai.analyzing': 'Menganalisis hasil pemindaian…',
   'ai.source.local': 'Ringkasan lokal',
   'ai.language': 'Bahasa:',
   'ai.problems': 'Masalah Utama yang Ditemukan',

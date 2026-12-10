@@ -51,15 +51,16 @@ function SkeletonLine({ w, delay }) {
 }
 
 export default function AiSummaryCard({ target, mode, stats, issues, summary, running, runId }) {
-  const { t } = useI18n();
+  const { t, lang, setLang } = useI18n(); // summary language = the GLOBAL EN/ID toggle
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const reqSeq = useRef(0);
   const fetchedRun = useRef(null); // runId guard: auto-fetch once per run
+  const langRef = useRef(lang); // current summary language without effect re-runs
+  const staleRun = useRef(false); // a NEW run started → late responses are dropped
   const [pdfBusy, setPdfBusy] = useState(false); // PDF report download in progress
   const [pdfError, setPdfError] = useState(null);
-  const [lang, setLang] = useState('en'); // summary language: 'en' (default) | 'id' (Bahasa Indonesia)
   /* ---- AI provider settings (Gemini 2.5 / OpenAI-compatible) ---- */
   const [aiSettingsOpen, setAiSettingsOpen] = useState(false);
   const [aiSettings, setAiSettings] = useState(() => loadLS('qa-ai-settings', {}) || {});
@@ -103,6 +104,7 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
   const fetchExplanation = useCallback(
     async (language) => {
       const seq = ++reqSeq.current;
+      staleRun.current = false;
       setLoading(true);
       setError(null);
       try {
@@ -122,26 +124,53 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
           })
         });
         const json = await res.json().catch(() => ({}));
-        if (seq !== reqSeq.current) return; // a newer request superseded this one
+        if (seq !== reqSeq.current || staleRun.current) return; // superseded / new scan started
         if (!res.ok) throw new Error(json.error || 'Failed to load the AI summary');
         setData(json);
       } catch (e) {
-        if (seq !== reqSeq.current) return;
+        if (seq !== reqSeq.current || staleRun.current) return;
         setError(e && e.message ? e.message : 'Failed to load the AI summary');
       } finally {
-        if (seq === reqSeq.current) setLoading(false);
+        if (seq === reqSeq.current && !staleRun.current) setLoading(false);
       }
     },
     [report]
   );
 
-  /* auto-call as soon as the run finishes (in the currently selected language) */
+  /* ---------------- TOTAL RESET at the start of a new run ----------------
+     verdict / main issues / practical fixes of the PREVIOUS scan must
+     never leak into the next one: everything is cleared the moment the
+     scanner starts, and the body shows the analyzing skeleton instead. */
+  useEffect(() => {
+    if (running) {
+      staleRun.current = true; // drop in-flight responses of the old run
+      reqSeq.current += 1; // invalidate any pending setState from them
+      setData(null);
+      setError(null);
+      setLoading(false);
+      setDevData(null);
+      setDevError(null);
+      setDevLoading(false);
+    }
+  }, [running]);
+
+  /* auto-call as soon as the run finishes — in the UI language chosen in
+     the header (EN/ID), never a hard-coded default */
   useEffect(() => {
     if (!summary || running) return;
     if (fetchedRun.current === runId) return;
     fetchedRun.current = runId;
+    fetchExplanation(langRef.current);
+  }, [summary, running, runId, fetchExplanation]);
+
+  /* the summary language ALWAYS follows the header EN/ID toggle — when
+     the user flips it, a finished report is re-translated immediately */
+  useEffect(() => {
+    langRef.current = lang;
+    if (!summary || running) return;
+    fetchedRun.current = runId;
     fetchExplanation(lang);
-  }, [summary, running, runId, fetchExplanation, lang]);
+  }, [lang]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const onReread = () => {
     if (!summary || loading) return;
@@ -203,14 +232,11 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
   /* section headings follow the language of the rendered summary content */
   const dataIsId = Boolean(data && data.language === 'id');
 
-  /* toggle the summary language EN ⇄ ID (re-fetches the AI summary) */
+  /* the card button flips the GLOBAL app language — the header pill, the
+     assistant header and this summary always stay in sync */
   const onToggleLang = () => {
     if (loading) return;
-    const next = lang === 'en' ? 'id' : 'en';
-    setLang(next);
-    if (!hasReport || running) return;
-    fetchedRun.current = runId;
-    fetchExplanation(next);
+    setLang(lang === 'en' ? 'id' : 'en');
   };
 
   /* ---------------- Dev Mode: technical report ---------------- */
@@ -442,10 +468,12 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
 
         {/* ---------- body ---------- */}
         <div className="px-4 pb-4 sm:px-5">
-          {loading && (
+          {/* analyzing skeleton — while the scan runs (fresh reset) or while the
+             AI writes the summary; never together with the Dev Mode body */}
+          {(loading || (running && !devMode)) && (
             <div className="space-y-4" aria-live="polite">
               <div className="flex items-center gap-2 text-[12.5px] font-medium text-sky-600 dark:text-sky-400">
-                <TypingDots /> {t('ai.typing')}
+                <TypingDots /> {loading ? t('ai.typing') : t('ai.analyzing')}
               </div>
               <div className="space-y-2.5">
                 <SkeletonLine w="92%" delay={0} />
@@ -644,7 +672,7 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
             </div>
           )}
 
-          {!devMode && !loading && error && (
+          {!devMode && !loading && !running && error && (
             <div className="rounded-xl border border-rose-500/30 bg-rose-500/5 p-3.5 text-center">
               <p className="text-[12.5px] font-medium text-rose-600 dark:text-rose-400">{error}</p>
               <button
@@ -658,7 +686,7 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
             </div>
           )}
 
-          {!devMode && !loading && !error && data && (
+          {!devMode && !loading && !running && !error && data && (
             <div className="animate-fade-up">
               <p className="text-[13.5px] font-medium leading-relaxed text-zinc-800 dark:text-zinc-100">
                 {data.conclusion}
@@ -715,7 +743,7 @@ export default function AiSummaryCard({ target, mode, stats, issues, summary, ru
             </div>
           )}
 
-          {!devMode && !loading && !error && !data && (
+          {!devMode && !loading && !running && !error && !data && (
             <div className="flex flex-col items-center justify-center gap-1.5 py-5 text-center">
               <SparklesIcon className="h-7 w-7 text-sky-400/50" />
               {running ? (

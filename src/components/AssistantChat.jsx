@@ -52,10 +52,22 @@ export default function AssistantChat() {
       setInput('');
       setBusy(true);
       try {
+        /* AI Settings saved in the AI Summary card popover (provider, model,
+           API key) — optional; the Worker also supports server-side secrets,
+           and without any key it falls back to the local knowledge base */
+        const aiCfg = loadLS('qa-ai-settings', null) || {};
         const res = await fetch('/api/assistant', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ question, language: lang, history })
+          body: JSON.stringify({
+            question,
+            language: lang,
+            history,
+            apiKey: aiCfg.apiKey || undefined,
+            baseUrl: aiCfg.baseUrl || undefined,
+            provider: aiCfg.provider || 'auto',
+            model: aiCfg.model || undefined
+          })
         });
         const json = await res.json().catch(() => ({}));
         if (seq !== seqRef.current) return;

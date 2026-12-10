@@ -326,8 +326,12 @@ export default function App() {
       return;
     }
     const targetLabel = isNative ? `app://${nativeCfg.appId || nativeCfg.appFile}` : normalized;
+    /* ---------------- TOTAL RESET of the previous run ----------------
+       every panel starts from zero: AI summary (verdict/issues/fixes),
+       Bug Inspector, KPI counts, Element Discovery, CCTV and the log
+       stream are wiped so nothing from the old scan leaks through. */
     setError(null);
-    setLogs([]);
+    setLightbox(null); // close a screenshot modal left open by the old run
     setIssues([]);
     setStats(ZERO_STATS);
     setSummary(null);
@@ -335,7 +339,16 @@ export default function App() {
     setRunStartedAt(Date.now());
     setRunTarget(targetLabel);
     setStatus('running');
-    /* reset live monitor feeds */
+    /* Live Execution Stream: empty, then ONLY the initial log of the new scan */
+    setLogs([
+      {
+        id: `boot-${Date.now()}`,
+        ts: Date.now(),
+        level: 'info',
+        msg: `${t('term.scanStart', { mode })} ${targetLabel}`
+      }
+    ]);
+    /* reset live monitor feeds (CCTV frame + activity banner + discovery) */
     setFrame(null);
     setActivity(null);
     setFound([]);

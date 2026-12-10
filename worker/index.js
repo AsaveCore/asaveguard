@@ -49,6 +49,11 @@ import { findForbiddenTarget } from '../src/lib/blocked-targets.js';
 /* PDF report builder for GET /api/report.pdf — pure JS, base-14 fonts. */
 import { buildPdfReport, pdfFilename } from './pdf.js';
 
+/* Real-AI provider chain for /api/explain-report & /api/assistant
+   (Gemini → OpenAI-compatible, wrangler secrets and/or the AI Settings
+   the user saves in the UI — with a graceful rule-based fallback). */
+import { aiChat, extractJson } from './ai.js';
+
 /* Scan engine + SSE coordinator — the class MUST be exported from this
    entry module for wrangler to register the Durable Object binding. */
 export { ScanCoordinator } from './scan-do.js';
@@ -969,6 +974,113 @@ function ruleSummary(report, language) {
 }
 
 /* -------------------------------------------------------------------- */
+/*  AI message builders — the Workers-edition port of lib/explainer.js   */
+/* -------------------------------------------------------------------- */
+
+function explainSystemPrompt(lang) {
+  if (lang === 'id') {
+    return (
+      'Jelaskan hasil QA test website ini dalam Bahasa Indonesia sehari-hari yang santai dan mudah dipahami orang awam. ' +
+      'Bagi menjadi 3 bagian pendek: (1) Kesimpulan Kondisi Web (Aman / Perlu Perbaikan), ' +
+      '(2) Masalah Utama yang Ditemukan (jelaskan dampaknya bagi pengguna tanpa jargon teknis berat), ' +
+      '(3) Saran Perbaikan Praktis.' +
+      '\n\nBalas HANYA dengan JSON valid tanpa teks lain di luar JSON (tanpa markdown fence), persis dengan bentuk ini:' +
+      '\n{"conclusion": "kesimpulan 1-2 kalimat tentang kondisi web", "problems": ["maksimal 5 poin"], "suggestions": ["maksimal 5 poin"]}' +
+      '\nAturan:' +
+      '\n- conclusion: 1-2 kalimat santai, sebutkan apakah web aman dipakai atau perlu perbaikan.' +
+      '\n- problems: satu kalimat per poin, sebutkan masalahnya DAN dampak langsungnya bagi pengguna (analogi sehari-hari boleh).' +
+      '\n- suggestions: satu kalimat per poin, langkah praktis yang bisa langsung dieksekusi developer, urut dari yang paling penting.' +
+      '\n- Hindari jargon teknis berat: katakan "halaman tiba-tiba berhenti", bukan "uncaught exception"; katakan "data gagal dimuat", bukan "HTTP 500".' +
+      '\n- Jangan mengarang masalah yang tidak ada di datanya. Kalau semuanya sehat, katakan dengan senang hati.' +
+      '\nKEWAJIBAN BAHASA (PRIORITAS TERTINGGI): Tulis SELURUH nilai JSON dalam Bahasa Indonesia yang santai dan benar. ' +
+      'Jangan gunakan bahasa Inggris atau bahasa lain. ' +
+      'Istilah teknis umum seperti "form", "server", "login", "scroll" boleh dipakai apa adanya.'
+    );
+  }
+  return (
+    'Explain this website QA test result in casual, plain everyday English that a non-technical person can easily understand. ' +
+    'Split it into 3 short sections: (1) Web Condition Conclusion (Safe / Needs Fixes), ' +
+    '(2) Top Issues Found (explain the impact on users without heavy technical jargon), ' +
+    '(3) Practical Fix Suggestions.' +
+    '\n\nReply ONLY with valid JSON and no other text outside the JSON (no markdown fence), exactly in this shape:' +
+    '\n{"conclusion": "1-2 sentence conclusion about the web condition", "problems": ["max 5 points"], "suggestions": ["max 5 points"]}' +
+    '\nRules:' +
+    '\n- conclusion: 1-2 casual sentences, state whether the web is safe to use or needs fixes.' +
+    '\n- problems: one sentence per point, mention the issue AND its direct impact on users (everyday analogies help).' +
+    '\n- suggestions: one sentence per point, practical steps a developer can act on right away, ordered from the most important.' +
+    '\n- Avoid heavy technical jargon: say "the page suddenly stops", not "uncaught exception"; say "the data failed to load", not "HTTP 500".' +
+    '\n- Do not invent problems that are not in the data. If everything is healthy, happily say so.' +
+    '\nLANGUAGE REQUIREMENT (HIGHEST PRIORITY): Write the ENTIRE JSON value in casual, plain ENGLISH only. ' +
+    'Never use Indonesian (Bahasa Indonesia) or any other language. ' +
+    'Every word of "conclusion", "problems" and "suggestions" must be English — keeping common tech words like "form" or "server" is fine.'
+  );
+}
+
+function explainMessages(report, lang) {
+  const issues = Array.isArray(report.issues)
+    ? report.issues.slice(0, 12).map((i) => ({
+        type: i.type,
+        severity: i.severity,
+        title: i.title,
+        url: i.url
+      }))
+    : [];
+  const payload = {
+    targetUrl: report.targetUrl || '',
+    mode: report.mode === 'chaos' ? 'Chaos Stress Test' : report.mode === 'security' ? 'Security Scan' : 'Smoke Test',
+    pagesChecked: report.pagesChecked || 0,
+    passedCount: report.passedCount || 0,
+    warningsCount: report.warningsCount || 0,
+    criticalCount: report.criticalCount || 0,
+    issues
+  };
+  return [
+    { role: 'system', content: explainSystemPrompt(lang) },
+    { role: 'user', content: JSON.stringify(payload, null, 1) }
+  ];
+}
+
+/** AI Settings sent per-request by the UI ({ provider, model, apiKey, baseUrl }). */
+function aiCfgFromBody(body) {
+  const b = body || {};
+  return {
+    provider: b.provider,
+    model: b.model,
+    apiKey: typeof b.apiKey === 'string' ? b.apiKey : undefined,
+    baseUrl: typeof b.baseUrl === 'string' ? b.baseUrl : undefined
+  };
+}
+
+function assistantSystemPrompt(lang) {
+  const T = KB[lang === 'id' ? 'id' : 'en'];
+  const kb = [
+    `APP: ${T.app}`,
+    `USAGE GUIDE:\n${T.guide.map((s, i) => `${i + 1}. ${s}`).join('\n')}`,
+    `FAQ:\n${T.faq.map((f) => `- ${f.a}`).join('\n')}`
+  ].join('\n\n');
+  return (lang === 'id'
+    ? 'Anda adalah asisten AI resmi di dalam aplikasi AsaveGuard — aplikasi QA Tester website (Smoke/Chaos/Security scan + laporan PDF). Jawab pertanyaan pengguna dengan santai, ramah, dan singkat (kira-kira maksimal 120 kata, kecuali diminta panduan lengkap). Gunakan fakta dari basis pengetahuan di bawah; kalau jawabannya tidak ada di sana, arahkan ke topik yang paling dekat. Balas SELURUHNYA dalam Bahasa Indonesia sehari-hari.'
+    : 'You are the official in-app AI assistant of AsaveGuard — a website QA tester app (Smoke/Chaos/Security scans + PDF reports). Answer casually, friendly and concise (roughly max 120 words unless the user asks for the full guide). Stick to the facts in the knowledge base below; when the answer is not there, point to the closest available topic. Reply ENTIRELY in plain English.'
+  ) + `\n\nKNOWLEDGE BASE:\n${kb}`;
+}
+
+function assistantMessages(body, lang) {
+  const history = Array.isArray(body.history)
+    ? body.history
+        .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
+        .slice(-6)
+        .map((m) => ({ role: m.role, content: m.content.trim().slice(0, 1500) }))
+        .filter((m) => m.content)
+    : [];
+  const q = String(body.question || '').trim().slice(0, 2000);
+  return [
+    { role: 'system', content: assistantSystemPrompt(lang) },
+    ...history,
+    { role: 'user', content: q || (lang === 'id' ? 'Halo!' : 'Hello!') }
+  ];
+}
+
+/* -------------------------------------------------------------------- */
 /*  Assistant — compact local knowledge base (EN / ID)                   */
 /* -------------------------------------------------------------------- */
 
@@ -991,7 +1103,7 @@ const KB = {
       { keys: ['worker', 'cloudflare', 'engine', 'playwright'], a: 'Edisi Workers menjalankan engine sungguhan lewat Cloudflare Browser Rendering (Durable Object + @cloudflare/playwright). Aplikasi staging (*.workers.dev, *.pages.dev, *.vercel.app, *.netlify.app) sepenuhnya diizinkan untuk dipindai.' },
       { keys: ['auto-login', 'login', 'kredensial'], a: 'Auto-Login mengisi form login target otomatis sebelum crawl. Isi username + password di popover Auto-Login pada bar konfigurasi.' },
       { keys: ['security', 'keamanan', 'sqli', 'xss'], a: 'Security Scan memeriksa header keamanan, cookie, CORS, file sensitif (.env/.git), SQL injection, XSS reflektif, hingga panel admin yang terekspos.' },
-      { keys: ['bahasa', 'language', 'indonesia', 'english'], a: 'Tombol EN|ID ada di navbar, halaman login, dan header asisten. AI Summary juga punya tombol bahasa tersendiri.' }
+      { keys: ['bahasa', 'language', 'indonesia', 'english'], a: 'Tombol EN|ID ada di navbar, halaman login, dan header asisten. Bahasa AI Summary otomatis mengikuti pilihan di header — ringkasan langsung diterjemahkan ulang begitu tombolnya diganti.' }
     ],
     fallback: 'Saya belum punya jawaban pasti di basis pengetahuan lokal. Coba tanya tentang: cara pakai, mode tes, Auto-Login, PDF, trial/VIP, atau edisi Cloudflare Workers.'
   },
@@ -1013,7 +1125,7 @@ const KB = {
       { keys: ['worker', 'cloudflare', 'engine', 'playwright'], a: 'The Workers edition runs the real engine through Cloudflare Browser Rendering (Durable Object + @cloudflare/playwright). Staging apps (*.workers.dev, *.pages.dev, *.vercel.app, *.netlify.app) are fully whitelisted for scanning.' },
       { keys: ['auto-login', 'login', 'credential'], a: 'Auto-Login fills the target app\u2019s login form before crawling. Set the username + password in the Auto-Login popover on the command bar.' },
       { keys: ['security', 'sqli', 'xss'], a: 'Security Scan checks security headers, cookies, CORS, sensitive files (.env/.git), SQL injection, reflected XSS, and exposed admin panels.' },
-      { keys: ['language', 'indonesian', 'english'], a: 'The EN|ID toggle lives on the navbar, login page, and assistant header. The AI Summary card has its own language button too.' }
+      { keys: ['language', 'indonesian', 'english'], a: 'The EN|ID toggle lives on the navbar, login page, and assistant header. The AI Summary language always follows the header toggle — flipping it re-translates the summary instantly.' }
     ],
     fallback: 'I don\u2019t have a confident local answer for that. Try asking about: usage, test modes, Auto-Login, PDF reports, trial/VIP, or the Cloudflare Workers edition.'
   }
@@ -1349,6 +1461,27 @@ async function handleApi(request, env, cfg, st, path, ctx) {
       /* invalid JSON */
     }
     const language = body.language === 'id' ? 'id' : 'en';
+    /* real AI first (wrangler secret and/or the AI Settings the user saved
+       in the UI) — the rule-based summary stays as the universal fallback */
+    try {
+      const out = await aiChat(env, aiCfgFromBody(body), explainMessages(body, language));
+      if (out && out.text) {
+        const parsed = extractJson(out.text);
+        if (parsed && (parsed.conclusion || parsed.problems || parsed.suggestions)) {
+          return json({
+            conclusion: String(parsed.conclusion || ''),
+            problems: Array.isArray(parsed.problems) ? parsed.problems.slice(0, 6).map((p) => String(p)) : [],
+            suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions.slice(0, 6).map((p) => String(p)) : [],
+            source: 'ai',
+            model: out.model,
+            language,
+            generatedAt: Date.now()
+          });
+        }
+      }
+    } catch (e) {
+      log('warn', `explain-report: AI unavailable → rule-based fallback (${e && e.message ? e.message : e})`);
+    }
     return json(ruleSummary(body, language));
   }
 
@@ -1510,8 +1643,23 @@ async function handleApi(request, env, cfg, st, path, ctx) {
       /* invalid JSON */
     }
     const language = body.language === 'id' ? 'id' : 'en';
+    /* real AI first (KB injected as the system prompt, conversation
+       history included) — the local knowledge base stays as fallback */
+    try {
+      const out = await aiChat(env, aiCfgFromBody(body), assistantMessages(body, language));
+      if (out && out.text && String(out.text).trim()) {
+        return json({
+          answer: String(out.text).trim(),
+          source: 'ai',
+          model: out.model,
+          language
+        });
+      }
+    } catch (e) {
+      log('warn', `assistant: AI unavailable → local KB fallback (${e && e.message ? e.message : e})`);
+    }
     const { answer, source } = assistantReply(body.question, language);
-    return json({ answer, source });
+    return json({ answer, source, language });
   }
 
   /* ---- native/mobile module: Appium lives on the Node.js edition ---- */
