@@ -237,21 +237,16 @@ async function resolveLicense(req) {
     }
     return { allowed: true, plan, unlimited: true, limit: TRIAL_LIMIT }; // env owner account
   }
-  /* anonymous — per-device trial */
-  const rec = trialDevices.get(req.deviceId) || { runs: 0 };
-  if (dbEnabled()) {
-    try {
-      const n = await incrTrialDeviceDb(req.deviceId, req.ip || null, req.headers['user-agent'] || null);
-      rec.runs = n;
-      trialDevices.set(req.deviceId, rec);
-      return { allowed: n <= TRIAL_LIMIT, plan: 'trial', runsUsed: n, limit: TRIAL_LIMIT, remaining: Math.max(0, TRIAL_LIMIT - n) };
-    } catch {
-      /* DB hiccup → fall through to the in-memory counter */
-    }
-  }
-  rec.runs += 1;
-  trialDevices.set(req.deviceId, rec);
-  return { allowed: rec.runs <= TRIAL_LIMIT, plan: 'trial', runsUsed: rec.runs, limit: TRIAL_LIMIT, remaining: Math.max(0, TRIAL_LIMIT - rec.runs) };
+  /* anonymous — the free trial is account-bound now: refuse (nothing is
+     burned) so quota can never be reset by clearing the device cookie */
+  return {
+    allowed: false,
+    signinRequired: true,
+    plan: 'trial',
+    runsUsed: 0,
+    limit: TRIAL_LIMIT,
+    remaining: TRIAL_LIMIT
+  };
 }
 
 /* OAuth account upsert (DB via SQL helper, memory otherwise) + VIP promotion */
@@ -272,9 +267,10 @@ async function upsertOauthUser({ email, name }) {
   return { id: u.id, username: u.username, email: u.email, plan: u.plan };
 }
 
-/* guard /api/* — a small whitelist stays open so anonymous visitors can use
-   their free trial (6 runs, enforced on /api/start); everything else needs a
-   session. Static /screenshots files are open because trial users must see
+/* guard /api/* — a small whitelist stays open so anonymous visitors can see
+   the trial badge and live state; /api/start itself answers 401 until signed
+   in (the trial is account-bound). Everything else needs a session. Static
+   /screenshots files are open because trial users must see
    the bug evidence of their runs. */
 const PUBLIC_API = new Set([
   '/api/login',
@@ -743,6 +739,13 @@ app.post('/api/start', async (req, res) => {
   const lic = await resolveLicense(req);
   state.runUserId = req.authUser?.userId || null; // for test_runs history (DB mode)
   if (!lic.allowed) {
+    if (lic.signinRequired) {
+      /* anonymous caller — the trial is account-bound, so sign in first */
+      return res.status(401).json({
+        error: 'Sign in to start your free trial — 6 free runs per account.',
+        code: 'SIGNIN_REQUIRED'
+      });
+    }
     return res.status(402).json({
       error: `Free trial used up (${lic.runsUsed}/${lic.limit} runs). Sign in and upgrade to keep testing.`,
       code: 'TRIAL_EXHAUSTED',

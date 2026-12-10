@@ -8,7 +8,7 @@ import Login from './pages/Login.jsx';
 import './index.css';
 
 /* Public marketing site (/), sign-in (/login), everything else → the
-   QA dashboard (works signed-in OR as an anonymous 3-run free trial). */
+   QA dashboard (sign-in required — the 6-run free trial is bound to the account). */
 function Router() {
   const path = usePath();
   if (path === '/login') return <Login />;

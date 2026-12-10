@@ -257,10 +257,10 @@ export default function Login() {
             )}
           </div>
 
-          {/* free trial — no account needed */}
+          {/* free trial — sign in first so the 6 runs bind to the account */}
           <button
             type="button"
-            onClick={() => navigate('/app')}
+            onClick={() => document.getElementById('login-user')?.focus()}
             className="mt-4 flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 text-[12.5px] font-bold text-emerald-600 transition-all hover:bg-emerald-500/20 active:scale-[0.98] dark:text-emerald-400"
           >
             ✦ {t('login.trial')}

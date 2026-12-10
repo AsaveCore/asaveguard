@@ -228,10 +228,10 @@ export default function Landing() {
               {t('land.heroDesc')}
             </p>
             <div className="mt-7 flex flex-col items-center justify-center gap-3 sm:flex-row lg:justify-start">
-              {/* the free trial needs NO account → straight to the dashboard */}
+              {/* the free trial is account-bound → sign in first (dashboard if already signed in) */}
               <button
                 type="button"
-                onClick={(e) => go(e, '/app')}
+                onClick={(e) => go(e, signedIn ? '/app' : '/login')}
                 className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-600 px-6 text-[14px] font-bold text-white shadow-glow-blue transition-all hover:brightness-105 active:scale-[0.98] sm:w-auto"
               >
                 {t('land.cta.startTrial')}
@@ -276,7 +276,7 @@ export default function Landing() {
           </div>
           <button
             type="button"
-            onClick={(e) => go(e, '/app')}
+            onClick={(e) => go(e, signedIn ? '/app' : '/login')}
             className="flex h-10 shrink-0 items-center gap-2 rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-600 px-5 text-[13px] font-bold text-white shadow-glow-blue transition-all hover:brightness-105 active:scale-[0.97]"
           >
             {t('land.cta.startTrial')}
@@ -344,7 +344,7 @@ export default function Landing() {
           <div className="relative mt-7 flex flex-col items-center justify-center gap-3 sm:flex-row">
             <button
               type="button"
-              onClick={(e) => go(e, '/app')}
+              onClick={(e) => go(e, signedIn ? '/app' : '/login')}
               className="inline-flex h-11 items-center gap-2 rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-600 px-7 text-[14px] font-bold text-white shadow-glow-blue transition-all hover:brightness-105 active:scale-[0.98]"
             >
               {t('land.cta.startTrial')}

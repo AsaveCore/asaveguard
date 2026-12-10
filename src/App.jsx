@@ -30,10 +30,9 @@ export default function App() {
   const { t } = useI18n();
 
   /* ---------------- auth gate ---------------- */
-  // The dashboard renders for a valid session OR for an anonymous visitor
-  // burning the free trial (6 runs, enforced server-side on /api/start).
-  // The server still protects non-trial API endpoints, so this gate is a
-  // UX layer on top of real server-side enforcement.
+  // The dashboard renders for a signed-in session only: the free trial
+  // (6 runs) is bound to the account and enforced server-side on /api/start,
+  // so an anonymous visitor is sent to /login before anything renders.
   const [auth, setAuth] = useState('checking'); // checking | ok
   const [me, setMe] = useState(null); // { username, plan } | null when anonymous
   /* licensing info from GET /api/trial (works for anonymous + signed-in) */
@@ -56,13 +55,16 @@ export default function App() {
     let alive = true;
     fetch('/api/auth/check')
       .then((r) => {
-        if (!alive) return;
-        /* 200 = signed in, 401 = anonymous free trial — both enter the app */
-        if (r.ok) return r.json();
-        return { authenticated: false };
+        if (!alive) return undefined;
+        /* the free trial is bound to an account — no session → login first */
+        if (!r.ok) {
+          navigate('/login');
+          return undefined;
+        }
+        return r.json();
       })
       .then((j) => {
-        if (!alive) return;
+        if (!alive || !j) return;
         setMe(j && j.authenticated ? { username: j.username, plan: j.plan } : null);
         setAuth('ok');
       })

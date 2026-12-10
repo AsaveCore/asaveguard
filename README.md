@@ -14,7 +14,7 @@ The app ships with a public marketing landing page, a bilingual UI (EN/ID), OAut
 | --- | --- | --- |
 | `/` | Public | Landing page — hero with a live-dashboard mock, feature grid, "How it works" steps, free-trial band, CTA and footer. Follows the dark/light theme toggle. |
 | `/login` | Public | Sign-in card (username + password) **plus "Continue with Google" / "Continue with GitHub"** and a "try it free" shortcut. |
-| `/app` | Public (trial) | The QA Bot dashboard — works signed-in **or** as an anonymous visitor burning the free trial. |
+| `/app` | Sign-in required | The QA Bot dashboard — the 6-run free trial is bound to the account, so visitors sign in first. |
 
 **Language toggle (EN | ID)** — a violet pill button on the landing page navbar, the login page and the dashboard top bar. The whole UI (landing, login, dashboard, popovers, modals, toasts) is translated; the choice persists in `localStorage` and defaults to the browser language (`id` → Indonesian, otherwise English). The AI assistant chat and the AI summary keep their own per-content language buttons.
 
@@ -22,18 +22,18 @@ The app ships with a public marketing landing page, a bilingual UI (EN/ID), OAut
 
 | Plan | Who | Runs |
 | --- | --- | --- |
-| `trial` | Anonymous device (before sign-in) and new accounts | **6 free runs** (`TRIAL_RUNS` env), counted per device cookie / per account, enforced server-side on `POST /api/start` |
+| `trial` | Signed-in accounts (OAuth or local) on their first runs | **6 free runs** (`TRIAL_RUNS` env), counted per account — sign-in required, enforced server-side on `POST /api/start` |
 | `vip` | Emails in the VIP list — private, not listed here (table `public.vip_emails` ∪ `VIP_EMAILS` env / `server.js` defaults) | **Free forever, unlimited** — auto-promoted at OAuth login |
 | `paid` | Accounts activated after payment (SQL: `update public.app_users set plan='paid' where email=…`) | Unlimited |
 
-When the trial is exhausted, `POST /api/start` answers `402 TRIAL_EXHAUSTED` and the dashboard opens a **paywall modal** (sign in / upgrade). The **Upgrade modal** lists the perks and records the upgrade request in the `payments` table (`POST /api/billing/request`). `GET /api/trial` returns the current plan/counter for the UI badge (`Trial · 1/3`, `VIP`, `PRO`).
+When the trial is exhausted, `POST /api/start` answers `402 TRIAL_EXHAUSTED` and the dashboard opens a **paywall modal** (sign in / upgrade). The **Upgrade modal** lists the perks and records the upgrade request in the `payments` table (`POST /api/billing/request`). `GET /api/trial` returns the current plan/counter for the UI badge (`Trial · 1/6`, `VIP`, `PRO`).
 
 **Authentication** — two modes, same behavior from the UI's point of view:
 
 - **Supabase / PostgreSQL (optional, multi-account)** — run `docs/supabase-schema.sql` in the Supabase SQL Editor, then set `DATABASE_URL` in `.env` and restart. Accounts live in `public.app_users` (bcrypt-verified **inside the database** via pgcrypto; OAuth accounts have a NULL password hash), sessions persist across restarts in `public.user_sessions` (only the SHA-256 of the token is stored), trial counters in `public.trial_usage`, and every finished test run is archived in `public.test_runs`. Seed account: **admin / asaveguard** (plan `vip`).
 - **Fallback (zero config, single account)** — when `DATABASE_URL` is absent: credentials from `AUTH_USERNAME` / `AUTH_PASSWORD` (defaults: **admin / asaveguard** — plan `vip`) and in-memory stores for sessions, trial counters and OAuth accounts. Failed logins get a small constant delay to blunt brute-force guessing.
 
-In both modes the session token is delivered as an **HttpOnly cookie** (so `EventSource`/SSE just works) *and* a JSON body token for `Authorization: Bearer` API clients. The trial product surface (`/api/state`, `/api/events`, `/api/start`, `/api/stop`, `/api/report.pdf`, screenshots…) is open to anonymous visitors so the free trial works without an account; every other `/api/*` route still requires a session and the guard **fails closed** if the auth database is unreachable. **Sign out** lives in the account menu (the round avatar button, top-right of the dashboard).
+In both modes the session token is delivered as an **HttpOnly cookie** (so `EventSource`/SSE just works) *and* a JSON body token for `Authorization: Bearer` API clients. The trial product surface (`/api/state`, `/api/events`, `/api/start`, `/api/stop`, `/api/report.pdf`, screenshots…) stays whitelisted for anonymous requests, but `/api/start` answers **401 `SIGNIN_REQUIRED`** until you sign in — the 6-run free trial is bound to the account, not to a device cookie, so it cannot be reset by clearing cookies; every other `/api/*` route still requires a session and the guard **fails closed** if the auth database is unreachable. **Sign out** lives in the account menu (the round avatar button, top-right of the dashboard).
 
 **OAuth (Google & GitHub)** — create OAuth clients and put the credentials in `.env`:
 
