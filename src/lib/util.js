@@ -56,6 +56,26 @@ export function normalizeUrlInput(raw) {
   }
 }
 
+/* Protected targets — AsaveGuard itself (its own domain, any *.pundify.tech
+   host, the workers.dev app host). Client-side pre-check so regular users
+   get an instant warning; the Worker /api/start enforces it server-side
+   (DEV accounts bypass there). */
+export function isProtectedTarget(raw) {
+  const t = String(raw || '').trim().toLowerCase();
+  if (!t) return false;
+  let host = '';
+  try {
+    host = new URL(/^https?:\/\//.test(t) ? t : `http://${t}`).hostname;
+  } catch {
+    return false;
+  }
+  if (!host) return false;
+  if (host === 'asaveguard.pundify.tech') return true;
+  if (host === 'pundify.tech' || host.endsWith('.pundify.tech')) return true;
+  if (host === 'asaveguard.workers.dev' || host.endsWith('.asaveguard.workers.dev')) return true;
+  return false;
+}
+
 export const LOG_STYLES = {
   info: { text: 'text-sky-300', badge: 'bg-sky-500/15 text-sky-300', label: 'INFO' },
   ok: { text: 'text-emerald-400', badge: 'bg-emerald-500/15 text-emerald-400', label: 'PASS' },

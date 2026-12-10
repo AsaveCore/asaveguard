@@ -10,10 +10,11 @@ import Lightbox from './components/Lightbox.jsx';
 import AssistantChat from './components/AssistantChat.jsx';
 import PaywallModal from './components/PaywallModal.jsx';
 import UpgradeModal from './components/UpgradeModal.jsx';
-import { fmtElapsed, normalizeUrlInput } from './lib/util.js';
+import { fmtElapsed, normalizeUrlInput, isProtectedTarget } from './lib/util.js';
 import { useI18n } from './lib/i18n.jsx';
 import { navigate } from './lib/router.js';
 import logoAsav from './assets/logo-asav.png';
+import RiwayatPanel from './components/RiwayatPanel.jsx';
 
 const ZERO_STATS = { pages: 0, pass: 0, warn: 0, error: 0, clicks: 0 };
 
@@ -264,6 +265,12 @@ export default function App() {
       setError(t('bar.errNativeMissing'));
       return;
     }
+    /* protected-target pre-check: this app itself is off-limits unless the
+       account is a dev account (the Worker enforces the same rule again) */
+    if (!isNative && normalized && !(license && license.dev) && isProtectedTarget(normalized)) {
+      setError(t('bar.errProtectedTarget'));
+      return;
+    }
     const targetLabel = isNative ? `app://${nativeCfg.appId || nativeCfg.appFile}` : normalized;
     setError(null);
     setLogs([]);
@@ -320,7 +327,11 @@ export default function App() {
           return;
         }
         const data = await res.json().catch(() => ({}));
-        setError(data.error || 'Failed to start the test');
+        setError(
+          data.warning === 'PROTECTED_TARGET'
+            ? t('bar.errProtectedTarget')
+            : data.error || 'Failed to start the test'
+        );
         setStatus('idle');
         return;
       }
@@ -331,7 +342,7 @@ export default function App() {
       setError(t('login.errServer'));
       setStatus('idle');
     }
-  }, [url, mode, viewportMode, credentials, headed, nativeCfg, chaosExtras, secOpts, t, refreshLicense, doLogout]);
+  }, [url, mode, viewportMode, credentials, headed, nativeCfg, chaosExtras, secOpts, license, t, refreshLicense, doLogout]);
 
   const onStop = useCallback(async () => {
     setStatus('stopping');

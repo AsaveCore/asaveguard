@@ -47,6 +47,14 @@ const VIP_EMAILS_DEFAULT = [
   'orcap180@gmail.com'
 ];
 
+/* Dev accounts (owner/team) — bypass the "don't scan this app" guard and
+   implicitly VIP. Extend via the DEV_EMAILS env var (comma-separated). */
+const DEV_EMAILS_DEFAULT = VIP_EMAILS_DEFAULT;
+
+/* Avatars are small base64 data URLs only — anything else is rejected. */
+const AVATAR_RE = /^data:image\/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+\/=]+$/;
+const AVATAR_MAX_LEN = 200_000;
+
 /* -------------------------------------------------------------------- */
 /*  Small helpers                                                        */
 /* -------------------------------------------------------------------- */
@@ -129,6 +137,15 @@ function config(env) {
        secret (service_role). Absent → the worker keeps its local fallback. */
     SUPABASE: supabaseCfg(env),
     TRIAL_RUNS: Math.max(0, parseInt(env.TRIAL_RUNS || '6', 10) || 6),
+    /* Dev accounts: DEV_EMAILS var ∪ default owner list ∪ the primary
+       "admin" account (DB or env) — only they may point a test at this
+       app itself (hard block for all other accounts, with a warning). */
+    DEV: new Set([
+      ...DEV_EMAILS_DEFAULT,
+      'admin', // primary admin account exists in the DB and/or as the env account
+      ...String(env.DEV_EMAILS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
+      String(env.AUTH_USERNAME || 'admin').trim().toLowerCase()
+    ]),
     VIP: new Set([...VIP_EMAILS_DEFAULT, ...String(env.VIP_EMAILS || '').split(',').map((s) => s.trim()).filter(Boolean)]),
     /* OAuth 2.0 (Google & GitHub) — enable by setting these as Wrangler
        secrets (npx wrangler secret put GOOGLE_CLIENT_ID …, see
@@ -273,16 +290,92 @@ async function upsertOauthUserSb(sb, email, name) {
 /*  Key-value store: Workers KV when bound, else in-memory (per isolate) */
 /* -------------------------------------------------------------------- */
 
+/* -------------------------------------------------------------------- */
+/*  Per-account activity history (KV) — private to the signed-in user,   */
+/*  rolling 30-day retention: old entries pruned on every write and the  */
+/*  key itself expires 30 days after the last write. No public endpoint, */
+/*  no cross-user reads — the log can never leak to another account.     */
+/* -------------------------------------------------------------------- */
+
+const ACT_RETENTION_DAYS = 30;
+const ACT_MAX_ENTRIES = 200;
+const actKey = (u) => `activity:${String(u || '').toLowerCase()}`;
+
+async function readActLog(st, username) {
+  let arr = [];
+  try {
+    const raw = st ? await st.get(actKey(username)) : null;
+    arr = raw ? JSON.parse(raw) : [];
+  } catch {
+    arr = [];
+  }
+  if (!Array.isArray(arr)) arr = [];
+  const cutoff = Date.now() - ACT_RETENTION_DAYS * 24 * 3600 * 1000;
+  return arr.filter((e) => e && Number.isFinite(e.t) && e.t >= cutoff);
+}
+
+async function appendActLog(st, username, action, detail = null) {
+  try {
+    if (!st || !st.persistent || !username) return; // memory fallback — history off
+    const entries = await readActLog(st, username);
+    entries.push({
+      t: Date.now(),
+      a: String(action || 'activity'),
+      d: detail == null || detail === '' ? null : String(detail).slice(0, 200)
+    });
+    while (entries.length > ACT_MAX_ENTRIES) entries.shift();
+    await st.put(actKey(username), JSON.stringify(entries), ACT_RETENTION_DAYS * 24 * 3600);
+  } catch (e) {
+    log('warn', `activity log write failed: ${e && e.message ? e.message : e}`);
+  }
+}
+
+/* Protected targets — the AsaveGuard app itself. Regular accounts get a
+   hard block + warning; DEV accounts bypass the guard. */
+function isProtectedTarget(cfg, request, raw) {
+  const t = String(raw || '').trim().toLowerCase();
+  if (!t) return false;
+  let host = '';
+  try {
+    host = new URL(/^[a-z][a-z0-9+.-]*:\/\//.test(t) ? t : `http://${t}`).hostname;
+  } catch {
+    return false;
+  }
+  if (!host) return false;
+  const hosts = new Set(['asaveguard.pundify.tech']);
+  try { hosts.add(new URL(request.url).hostname); } catch { /* ignore */ }
+  if (cfg.PUBLIC_ORIGIN) {
+    try { hosts.add(new URL(cfg.PUBLIC_ORIGIN).hostname); } catch { /* ignore */ }
+  }
+  if (hosts.has(host)) return true;
+  if (host === 'pundify.tech' || host.endsWith('.pundify.tech')) return true;
+  if (host === 'asaveguard.workers.dev' || host.endsWith('.asaveguard.workers.dev')) return true;
+  return false;
+}
+
+/* Dev check for a session — the d flag is minted into the token at login
+   time; the username fallback covers sessions issued before the flag. */
+const isDevSession = (cfg, session) =>
+  Boolean(session && (session.d === 1 || cfg.DEV.has(String(session.u || '').toLowerCase())));
+
 function store(env) {
   if (env.KV && typeof env.KV.get === 'function') {
     return {
       persistent: true,
       get: async (k) => env.KV.get(k),
-      put: async (k, v) => env.KV.put(k, String(v), { expirationTtl: 90 * 24 * 3600 })
+      /* ttlSeconds falsy → key never expires (avatars); numeric → TTL */
+      put: async (k, v, ttlSeconds = 90 * 24 * 3600) =>
+        env.KV.put(k, String(v), ttlSeconds ? { expirationTtl: Math.max(60, ttlSeconds) } : {}),
+      del: async (k) => env.KV.delete(k)
     };
   }
   const mem = (globalThis.__ASVG_KV__ ||= new Map());
-  return { persistent: false, get: async (k) => mem.get(k) ?? null, put: async (k, v) => void mem.set(k, String(v)) };
+  return {
+    persistent: false,
+    get: async (k) => mem.get(k) ?? null,
+    put: async (k, v) => void mem.set(k, String(v)),
+    del: async (k) => void mem.delete(k)
+  };
 }
 
 /* -------------------------------------------------------------------- */
@@ -340,9 +433,9 @@ async function upsertOauthUser(st, cfg, { email, name }) {
 /*  Stateless session tokens: v1.<payload>.<hmac>                        */
 /* -------------------------------------------------------------------- */
 
-async function createSessionToken(cfg, username, plan) {
+async function createSessionToken(cfg, username, plan, dev = false) {
   const key = await hmacKey(cfg.SESSION_SECRET);
-  const payload = { u: username, p: plan, iat: Date.now(), exp: Date.now() + SESSION_TTL * 1000 };
+  const payload = { u: username, p: plan, d: dev ? 1 : 0, iat: Date.now(), exp: Date.now() + SESSION_TTL * 1000 };
   const body = b64urlJson(payload);
   const sig = await hmacSign(key, body);
   return `v1.${body}.${sig}`;
@@ -405,6 +498,7 @@ async function trialInfo(request, env, cfg, st) {
       anonymous: !authenticated,
       username: session ? session.u : null,
       plan,
+      dev: authenticated ? isDevSession(cfg, session) : false,
       unlimited,
       runsUsed: used,
       trialLimit: cfg.TRIAL_RUNS,
@@ -644,7 +738,7 @@ async function handleApi(request, env, cfg, st, path) {
     /* 200 even when anonymous — avoids the browser console 401 noise */
     const session = await getSession(request, cfg);
     if (!session) return json({ authenticated: false });
-    return json({ authenticated: true, username: session.u, plan: session.p });
+    return json({ authenticated: true, username: session.u, plan: session.p, dev: isDevSession(cfg, session) });
   }
 
   if (path === '/api/login' && method === 'POST') {
@@ -665,7 +759,20 @@ async function handleApi(request, env, cfg, st, path) {
         const dbUser = await verifyLoginSb(cfg.SUPABASE, username, password);
         if (dbUser && dbUser.username) {
           const plan = dbUser.plan || 'trial';
-          const token = await createSessionToken(cfg, dbUser.username, plan);
+          /* dev status comes from the account e-mail (DEV list) */
+          let email = null;
+          try {
+            const rows = await sbRest(cfg.SUPABASE, `app_users?select=email&username=eq.${encodeURIComponent(dbUser.username)}`);
+            email = Array.isArray(rows) && rows[0] ? rows[0].email : null;
+          } catch {
+            /* non-fatal */
+          }
+          const dev = Boolean(
+            (email && cfg.DEV.has(String(email).toLowerCase())) ||
+            cfg.DEV.has(String(dbUser.username || '').toLowerCase())
+          );
+          await appendActLog(st, dbUser.username, 'login.password', email || dbUser.username);
+          const token = await createSessionToken(cfg, dbUser.username, plan, dev);
           log('ok', `Signed in (db): ${dbUser.username} (${plan})`);
           return json(
             { ok: true, token, username: dbUser.username, plan },
@@ -686,7 +793,8 @@ async function handleApi(request, env, cfg, st, path) {
       return errResp('Invalid username or password.', 401);
     }
     const plan = 'vip'; // env account — VIP parity with the Node.js fallback mode
-    const token = await createSessionToken(cfg, username, plan);
+    await appendActLog(st, username, 'login.password', `${username} (env)`);
+    const token = await createSessionToken(cfg, username, plan, true); // env account = dev
     log('ok', `Signed in: ${username} (vip)`);
     return json(
       { ok: true, token, username, plan },
@@ -696,6 +804,8 @@ async function handleApi(request, env, cfg, st, path) {
   }
 
   if (path === '/api/logout' && method === 'POST') {
+    const outSession = await getSession(request, cfg);
+    if (outSession) await appendActLog(st, outSession.u, 'logout', null);
     return json({ ok: true }, 200, {
       'Set-Cookie': `${SESSION_COOKIE}=; Path=/; Max-Age=0; SameSite=Lax; Secure; HttpOnly`
     });
@@ -715,6 +825,21 @@ async function handleApi(request, env, cfg, st, path) {
     } catch {
       /* invalid JSON */
     }
+    /* ---- protected-target guard: this app itself is off-limits (non-dev) ---- */
+    const guardUrl = String(body.url || '').trim();
+    if (guardUrl && !isDevSession(cfg, startSession) && isProtectedTarget(cfg, request, guardUrl)) {
+      await appendActLog(st, startSession.u, 'scan.blocked', guardUrl);
+      log('warn', `Blocked scan of protected target by ${startSession.u}`);
+      return json(
+        {
+          error:
+            'Target terlarang: asaveguard.pundify.tech / aplikasi ini tidak boleh dijadikan target test. (Protected target — this app cannot be scanned.)',
+          warning: 'PROTECTED_TARGET'
+        },
+        403
+      );
+    }
+    await appendActLog(st, startSession.u, 'scan.start', `${guardUrl || 'native target'} (${body.mode || 'smoke'})`);
     log('warn', `Start requested for ${body.url || 'target'} — engine not available in the Workers edition.`);
     return errResp(
       'The test engine (Playwright) needs a full Node.js server and cannot run inside Cloudflare Workers. This Workers edition (Phase 1) serves the UI, accounts, trial and API. Run `npm start` on a Node.js host for real test runs.',
@@ -748,6 +873,7 @@ async function handleApi(request, env, cfg, st, path) {
     if (!session) return errResp('Sign in first to request an upgrade.', 401);
     const id = crypto.randomUUID();
     await st.put(`payment:${id}`, JSON.stringify({ id, user: session.u, at: Date.now(), status: 'requested' }));
+    await appendActLog(st, session.u, 'billing.request', null);
     return json({ ok: true, payment: { id, user: session.u, status: 'requested' } });
   }
 
@@ -772,6 +898,58 @@ async function handleApi(request, env, cfg, st, path) {
   }
   if (path === '/api/mobile/app' && method === 'DELETE') {
     return json({ ok: true });
+  }
+
+  /* ---- per-account avatar (private, KV-backed; owner-session only) ---- */
+  if (path === '/api/account/avatar' && method === 'GET') {
+    const session = await getSession(request, cfg);
+    if (!session) return errResp('Sign in required.', 401);
+    let avatar = null;
+    try {
+      const raw = await st.get(`avatar:${String(session.u).toLowerCase()}`);
+      avatar = raw && raw.length <= AVATAR_MAX_LEN && AVATAR_RE.test(raw) ? raw : null;
+    } catch {
+      avatar = null;
+    }
+    return json({ avatar, dev: isDevSession(cfg, session) });
+  }
+  if (path === '/api/account/avatar' && method === 'POST') {
+    const session = await getSession(request, cfg);
+    if (!session) return errResp('Sign in required.', 401);
+    if (!st.persistent) return errResp('Persistent storage unavailable — avatar cannot be saved right now.', 503);
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {
+      /* invalid JSON */
+    }
+    const dataUrl = String(body.avatar || '').trim();
+    if (!AVATAR_RE.test(dataUrl) || dataUrl.length > AVATAR_MAX_LEN) {
+      return errResp('Avatar must be a small base64 image (data:image/png|jpeg|webp, max ~150 KB).', 400);
+    }
+    await st.put(`avatar:${String(session.u).toLowerCase()}`, dataUrl, 0); // no TTL
+    await appendActLog(st, session.u, 'avatar.update', null);
+    return json({ ok: true, avatar: dataUrl });
+  }
+  if (path === '/api/account/avatar' && method === 'DELETE') {
+    const session = await getSession(request, cfg);
+    if (!session) return errResp('Sign in required.', 401);
+    try {
+      await st.del(`avatar:${String(session.u).toLowerCase()}`);
+    } catch {
+      /* best effort */
+    }
+    await appendActLog(st, session.u, 'avatar.update', null);
+    return json({ ok: true, avatar: null });
+  }
+
+  /* ---- per-account activity history — private, 30-day rolling window ---- */
+  if (path === '/api/account/logs' && method === 'GET') {
+    const session = await getSession(request, cfg);
+    if (!session) return errResp('Sign in required.', 401);
+    const entries = await readActLog(st, session.u);
+    entries.sort((a, b) => b.t - a.t);
+    return json({ logs: entries, retentionDays: ACT_RETENTION_DAYS, persistent: Boolean(st.persistent) });
   }
 
   /* ---- OAuth 2.0 — Google & GitHub, dua jalur otomatis ----
@@ -942,7 +1120,13 @@ async function handleApi(request, env, cfg, st, path) {
         user = await upsertOauthUser(st, cfg, { email, name });
       }
       if (!user || !user.username) throw new Error('account store returned no user');
-      const token = await createSessionToken(cfg, user.username, user.plan);
+      await appendActLog(st, user.username, `login.${k}`, email);
+      const token = await createSessionToken(
+        cfg,
+        user.username,
+        user.plan,
+        cfg.DEV.has(String(email).toLowerCase()) || cfg.DEV.has(String(user.username || '').toLowerCase())
+      );
       log('ok', `Signed in via ${k}: ${email} (${user.plan})`);
       return redirect(`${pub}/app`, [cookieHeader(SESSION_COOKIE, token, SESSION_TTL), clearState]);
     } catch (e) {

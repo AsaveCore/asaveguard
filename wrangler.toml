@@ -38,16 +38,12 @@ PUBLIC_ORIGIN = "https://asaveguard.pundify.tech"
 # Then run docs/supabase-migration-v3-worker.sql in the Supabase SQL editor.
 SUPABASE_URL = "https://crtensjlncqxvpyjhoma.supabase.co"
 
-# ----------------------------------------------------------------
-# OPTIONAL — persistent trial counters (recommended for production)
-# ----------------------------------------------------------------
-# Without this binding the trial counter lives in per-isolate memory
-# (works, but resets when an isolate is recycled). To make it durable:
-#   1. npx wrangler kv namespace create TRIAL
-#   2. paste the returned id below, then uncomment the 3 lines:
-# [[kv_namespaces]]
-# binding = "KV"
-# id = "PASTE_KV_NAMESPACE_ID_HERE"
+# Persistent storage (AKTIF): avatars + per-account activity history
+# (30-day rolling retention) + durable trial counters live in this
+# namespace — server-side only, never publicly readable.
+[[kv_namespaces]]
+binding = "KV"
+id = "199373cccce04677b84ce2479809f568"
 
 # ----------------------------------------------------------------
 # OPTIONAL — custom domain (the zone must be on this CF account)

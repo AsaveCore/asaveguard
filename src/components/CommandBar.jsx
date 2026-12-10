@@ -29,6 +29,7 @@ import {
 import { normalizeUrlInput, loadLS } from '../lib/util.js';
 import { useI18n, LangToggle } from '../lib/i18n.jsx';
 import logoAsav from '../assets/logo-asav.png';
+import RiwayatPanel from './RiwayatPanel.jsx';
 
 /* ------------------------------------------------------------------ */
 /*  Floating Top Bar + Test Configuration Panel                        */
@@ -1094,11 +1095,107 @@ function SettingsPopover({ running }) {
 
 function AvatarMenu({ history, removeFromHistory, running, onLogout, me, license, onOpenUpgrade }) {
   const ref = useRef(null);
+  const fileRef = useRef(null);
   const [open, setOpen] = useState(false);
   const [pdfBusy, setPdfBusy] = useState(false);
   const [pdfMsg, setPdfMsg] = useState(null);
+  const [avatar, setAvatar] = useState(null);
+  const [dev, setDev] = useState(false);
+  const [avBusy, setAvBusy] = useState(false);
+  const [avMsg, setAvMsg] = useState(null); // null | 'saved' | 'tooBig' | 'err'
+  const [riwayatOpen, setRiwayatOpen] = useState(false);
   const { t } = useI18n();
   usePopoverClose(ref, open, setOpen);
+
+  /* load this session's saved avatar + dev flag (private endpoints only) */
+  useEffect(() => {
+    fetch('/api/account/avatar')
+      .then((r) => r.json().catch(() => ({})))
+      .then((j) => {
+        if (j && j.avatar) setAvatar(j.avatar);
+        if (j && j.dev) setDev(true);
+      })
+      .catch(() => {});
+  }, []);
+
+  /* file → square JPEG data URL (center-crop + downscale) → POST */
+  const onPickFile = (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file || avBusy) return;
+    if (!/^image\//.test(file.type)) {
+      setAvMsg('err');
+      return;
+    }
+    setAvBusy(true);
+    setAvMsg(null);
+    const render = (size, quality) =>
+      new Promise((resolve) => {
+        const img = new Image();
+        const url = URL.createObjectURL(file);
+        img.onload = () => {
+          const side = Math.min(img.naturalWidth, img.naturalHeight);
+          const sx = (img.naturalWidth - side) / 2;
+          const sy = (img.naturalHeight - side) / 2;
+          const canvas = document.createElement('canvas');
+          canvas.width = size;
+          canvas.height = size;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+          URL.revokeObjectURL(url);
+          resolve(canvas.toDataURL('image/jpeg', quality));
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          resolve(null);
+        };
+        img.src = url;
+      });
+    (async () => {
+      try {
+        let dataUrl = await render(160, 0.85);
+        if (dataUrl && dataUrl.length > 180000) dataUrl = await render(112, 0.8);
+        if (!dataUrl) {
+          setAvMsg('err');
+          return;
+        }
+        const res = await fetch('/api/account/avatar', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ avatar: dataUrl })
+        });
+        if (res.ok) {
+          setAvatar(dataUrl);
+          setAvMsg('saved');
+        } else if (res.status === 400) {
+          setAvMsg('tooBig');
+        } else {
+          setAvMsg('err');
+        }
+      } catch {
+        setAvMsg('err');
+      } finally {
+        setAvBusy(false);
+      }
+    })();
+  };
+
+  const onRemoveAvatar = async () => {
+    if (avBusy || !avatar) return;
+    setAvBusy(true);
+    setAvMsg(null);
+    try {
+      const res = await fetch('/api/account/avatar', { method: 'DELETE' });
+      if (res.ok) {
+        setAvatar(null);
+        setAvMsg('saved');
+      } else setAvMsg('err');
+    } catch {
+      setAvMsg('err');
+    } finally {
+      setAvBusy(false);
+    }
+  };
 
   const filenameFromDisposition = (res) => {
     try {
@@ -1155,20 +1252,46 @@ function AvatarMenu({ history, removeFromHistory, running, onLogout, me, license
         aria-expanded={open}
         aria-label={t('bar.account')}
         title={t('bar.account')}
-        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-amber-400 to-sky-500 font-mono text-[12px] font-bold text-white shadow-glow-sm ring-1 ring-white/40 transition-transform hover:brightness-105 active:scale-95 dark:ring-white/20"
+        className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full bg-gradient-to-br from-amber-400 to-sky-500 font-mono text-[12px] font-bold text-white shadow-glow-sm ring-1 ring-white/40 transition-transform hover:brightness-105 active:scale-95 dark:ring-white/20"
       >
-        {initials}
+        {avatar ? (
+          <img
+            src={avatar}
+            alt={me && me.username ? me.username : 'avatar'}
+            className="h-full w-full object-cover"
+            draggable="false"
+          />
+        ) : (
+          initials
+        )}
       </button>
 
       {open && (
         <div className="absolute right-0 top-full z-50 mt-2 w-[270px] max-w-[calc(100vw-28px)] overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl dark:border-white/10 dark:bg-charcoal-800 dark:shadow-glass">
           <div className="flex items-center gap-3 px-4 py-3.5">
-            <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-amber-400 to-sky-500 font-mono text-[15px] font-bold text-white shadow-glow-sm ring-1 ring-white/40">
-              {initials}
+            <span className="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-full bg-gradient-to-br from-amber-400 to-sky-500 font-mono text-[15px] font-bold text-white shadow-glow-sm ring-1 ring-white/40">
+              {avatar ? (
+                <img
+                  src={avatar}
+                  alt={me && me.username ? me.username : 'avatar'}
+                  className="h-full w-full object-cover"
+                  draggable="false"
+                />
+              ) : (
+                initials
+              )}
             </span>
-            <div className="min-w-0">
-              <p className="truncate text-[13px] font-bold text-zinc-800 dark:text-zinc-100">
-                {me ? me.username : 'AsaveGuard'}
+            <div className="min-w-0 flex-1">
+              <p className="flex items-center gap-1.5 truncate text-[13px] font-bold text-zinc-800 dark:text-zinc-100">
+                <span className="truncate">{me ? me.username : 'AsaveGuard'}</span>
+                {dev && (
+                  <span
+                    className="shrink-0 rounded bg-sky-500/15 px-1 py-0.5 font-mono text-[9px] font-bold text-sky-600 dark:text-sky-400"
+                    title={t('bar.devNote')}
+                  >
+                    {t('bar.devBadge')}
+                  </span>
+                )}
               </p>
               <p className="truncate text-[10.5px] font-medium text-slate-500 dark:text-zinc-500">
                 {plan === 'trial' ? t('bar.localSession') : planLabel}
@@ -1189,6 +1312,38 @@ function AvatarMenu({ history, removeFromHistory, running, onLogout, me, license
                 <span className="min-w-0 flex-1 truncate">{t('trial.upgradeCta')}</span>
               </button>
             )}
+            <button
+              type="button"
+              className={`${item} text-zinc-700 hover:bg-slate-100 disabled:text-slate-400 dark:text-zinc-200 dark:hover:bg-white/[0.05]`}
+              onClick={() => fileRef.current && fileRef.current.click()}
+              disabled={avBusy}
+            >
+              <SparklesIcon className="h-4 w-4 shrink-0 text-fuchsia-500" />
+              <span className="min-w-0 flex-1 truncate">{avBusy ? t('bar.avatarSaving') : t('bar.changeAvatar')}</span>
+            </button>
+            <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={onPickFile} />
+            {avatar && (
+              <button
+                type="button"
+                className={`${item} text-zinc-700 hover:bg-slate-100 disabled:text-slate-400 dark:text-zinc-200 dark:hover:bg-white/[0.05]`}
+                onClick={onRemoveAvatar}
+                disabled={avBusy}
+              >
+                <TrashIcon className="h-4 w-4 shrink-0 text-rose-500" />
+                <span className="min-w-0 flex-1 truncate">{t('bar.avatarRemove')}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className={`${item} text-zinc-700 hover:bg-slate-100 disabled:text-slate-400 dark:text-zinc-200 dark:hover:bg-white/[0.05]`}
+              onClick={() => {
+                setOpen(false);
+                setRiwayatOpen(true);
+              }}
+            >
+              <RadarIcon className="h-4 w-4 shrink-0 text-sky-500" />
+              <span className="min-w-0 flex-1 truncate">{t('bar.history')}</span>
+            </button>
             <button
               type="button"
               className={`${item} text-zinc-700 hover:bg-slate-100 disabled:text-slate-400 dark:text-zinc-200 dark:hover:bg-white/[0.05]`}
@@ -1229,11 +1384,23 @@ function AvatarMenu({ history, removeFromHistory, running, onLogout, me, license
               {pdfMsg}
             </p>
           )}
+          {avMsg && (
+            <p
+              className={`border-t border-slate-200/80 px-4 py-2 text-[10.5px] font-semibold leading-snug dark:border-white/[0.06] ${
+                avMsg === 'saved'
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-red-500 dark:text-red-400'
+              }`}
+            >
+              {avMsg === 'saved' ? t('bar.avatarSaved') : avMsg === 'tooBig' ? t('bar.avatarTooBig') : t('bar.avatarErr')}
+            </p>
+          )}
           <p className="border-t border-slate-200/80 px-4 py-2.5 text-[10px] font-medium leading-snug text-slate-400 dark:border-white/[0.06] dark:text-zinc-600">
             {t('bar.privacyNote')}
           </p>
         </div>
       )}
+      <RiwayatPanel open={riwayatOpen} onClose={() => setRiwayatOpen(false)} />
     </div>
   );
 }

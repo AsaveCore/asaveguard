@@ -11,7 +11,7 @@ import { MobileRunner, listDevices } from './lib/modules/mobile-engine.js';
 import { NetworkChaos } from './lib/modules/network-chaos.js';
 import { TechLog } from './lib/modules/techlog.js';
 import { moduleStatuses } from './lib/modules/index.js';
-import { dbEnabled, verifyLoginDb, createSessionDb, getSessionDb, destroySessionDb, purgeExpiredSessionsDb, recordTestRunSafe, vipEmailsDb, incrTrialDeviceDb, incrUserRunsDb, upsertOauthUserDb, createPaymentDb } from './lib/auth-store.js';
+import { dbEnabled, verifyLoginDb, createSessionDb, getSessionDb, destroySessionDb, purgeExpiredSessionsDb, recordTestRunSafe, vipEmailsDb, incrTrialDeviceDb, incrUserRunsDb, upsertOauthUserDb, createPaymentDb, userEmailByIdDb } from './lib/auth-store.js';
 
 /* ---- .env loader (no dependency): KEY=VALUE lines, existing env wins ---- */
 try {
@@ -94,6 +94,53 @@ async function vipEmailSet() {
   return set;
 }
 const isVipEmail = async (email) => (email ? (await vipEmailSet()).has(String(email).toLowerCase()) : false);
+
+/* Dev accounts (owner/team) — the only accounts allowed to point a test at
+   the AsaveGuard app itself. Everyone else gets a hard block + warning. */
+const devAccountSet = new Set([
+  ...VIP_EMAILS_DEFAULT,
+  'admin', // primary admin account (DB and/or env)
+  String(process.env.AUTH_USERNAME || 'admin').trim().toLowerCase(),
+  ...String(process.env.DEV_EMAILS || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+]);
+
+function isProtectedTargetServer(raw) {
+  const t = String(raw || '').trim().toLowerCase();
+  if (!t) return false;
+  let host = '';
+  try {
+    host = new URL(/^https?:\/\//.test(t) ? t : `http://${t}`).hostname;
+  } catch {
+    return false;
+  }
+  if (!host) return false;
+  const hosts = new Set(['asaveguard.pundify.tech']);
+  if (process.env.PUBLIC_ORIGIN) {
+    try { hosts.add(new URL(String(process.env.PUBLIC_ORIGIN)).hostname); } catch { /* ignore */ }
+  }
+  if (hosts.has(host)) return true;
+  if (host === 'pundify.tech' || host.endsWith('.pundify.tech')) return true;
+  if (host === 'asaveguard.workers.dev' || host.endsWith('.asaveguard.workers.dev')) return true;
+  return false;
+}
+
+async function isDevAccount(sess) {
+  if (!sess) return false;
+  const names = [sess.username, sess.email].filter(Boolean).map((s) => String(s).toLowerCase());
+  if (names.some((n) => devAccountSet.has(n))) return true;
+  if (dbEnabled() && sess.userId && !sess.email) {
+    try {
+      const email = await userEmailByIdDb(sess.userId);
+      return Boolean(email && devAccountSet.has(String(email).toLowerCase()));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
 
 /* OAuth 2.0 providers — endpoints are env-overridable so the flow can be
    exercised against a local mock IdP in tests */
@@ -699,6 +746,16 @@ app.post('/api/start', async (req, res) => {
   }
   if (!isNative && !['both', 'desktop', 'mobile'].includes(viewportMode)) {
     return res.status(400).json({ error: 'viewportMode must be "both", "desktop", or "mobile".' });
+  }
+
+  /* protected-target guard — the AsaveGuard app itself is off-limits unless
+     the signed-in account is a dev account (owner/team) */
+  if (!isNative && target && !(await isDevAccount(req.authUser || null)) && isProtectedTargetServer(target)) {
+    return res.status(403).json({
+      error:
+        'Target terlarang: asaveguard.pundify.tech / aplikasi ini tidak boleh dijadikan target test. (Protected target — this app cannot be scanned.)',
+      warning: 'PROTECTED_TARGET'
+    });
   }
 
   /* optional global browser proxy — validated early so a typo fails loudly
