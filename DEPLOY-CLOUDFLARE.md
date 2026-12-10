@@ -53,7 +53,44 @@ npx wrangler secret put SESSION_SECRET   # string acak 32+ karakter (mis. dari: 
 Kalau dilewati, dipakai default `admin / asaveguard` — **wajib diganti** sebelum
 dibagikan ke publik.
 
-## 5. (Opsional) Domain custom
+## 5. (Opsional) Aktifkan login via Google & GitHub (OAuth)
+
+Tanpa langkah ini tombol "Lanjut dengan Google/GitHub" hanya menampilkan petunjuk
+setup dan login tetap bisa lewat username/password. Untuk mengaktifkannya:
+
+**a. Buat OAuth client di Google**
+
+1. Buka <https://console.cloud.google.com> → **APIs & Services → Credentials →
+   Create credentials → OAuth client ID** (Application type: **Web application**).
+2. Tambahkan **Authorized redirect URI** — ganti dengan domain Worker Anda:
+   `https://asaveguard.<subdomain>.workers.dev/api/auth/google/callback`
+3. Catat **Client ID** dan **Client secret**.
+
+**b. Buat OAuth App di GitHub**
+
+1. Buka <https://github.com/settings/developers> → **OAuth Apps → New OAuth App**.
+2. **Authorization callback URL**:
+   `https://asaveguard.<subdomain>.workers.dev/api/auth/github/callback`
+3. Catat **Client ID**, lalu tekan **Generate a new client secret**.
+
+**c. Simpan sebagai secrets, lalu deploy ulang**
+
+```bash
+npx wrangler secret put GOOGLE_CLIENT_ID
+npx wrangler secret put GOOGLE_CLIENT_SECRET
+npx wrangler secret put GITHUB_CLIENT_ID
+npx wrangler secret put GITHUB_CLIENT_SECRET
+npx wrangler deploy
+```
+
+Setelah keempat secrets terpasang, tombol Google/GitHub di halaman login langsung
+aktif — `GET /api/trial` kini melaporkan `"providers":{"google":true,"github":true}`.
+Akun OAuth baru otomatis dapat plan `trial` (6 run gratis per akun); email yang
+terdaftar di daftar VIP dipromosikan ke `vip` saat login. Pakai domain custom?
+Ganti semua callback URI di atas dengan domain custom Anda — kedua provider
+mencocokkan redirect URI secara persis.
+
+## 6. (Opsional) Domain custom
 
 Pastikan domainnya berada di akun Cloudflare yang sama (zone aktif). Buka
 `wrangler.toml`, hapus tanda `#` pada blok `routes` dan ganti hostname:
@@ -68,7 +105,7 @@ Deploy ulang setelah mengubahnya. Cloudflare otomatis membuat DNS + sertifikat T
 Tanpa domain custom, aplikasi sudah langsung hidup di
 `https://asaveguard.<subdomain-akun>.workers.dev` (HTTPS otomatis).
 
-## 6. Deploy
+## 7. Deploy
 
 ```bash
 npx wrangler deploy
@@ -85,7 +122,7 @@ Perintah berguna sehari-hari:
 | `npx wrangler secret list` | Daftar secrets yang sudah diset |
 | `npx wrangler deploy` | Deploy ulang setiap kali kode/aset berubah |
 
-## 7. Verifikasi cepat setelah deploy
+## 8. Verifikasi cepat setelah deploy
 
 ```bash
 curl -s https://asaveguard.<subdomain>.workers.dev/api/trial
@@ -113,7 +150,7 @@ Lalu buka URL-nya di browser: landing page → login → dashboard.
 | AI Summary (mesin aturan lokal) | Aktif (terpanggil setelah run) |
 | **Start Test (engine Playwright)** | **Placeholder — pesan jelas muncul di UI** |
 | Screenshot / Live Browser / PDF report | Menunggu engine (fase 2) |
-| OAuth Google/GitHub | Belum (tombol menampilkan petunjuk setup) |
+| OAuth Google/GitHub | **Aktif** — set 4 secrets (`*_CLIENT_ID` / `*_CLIENT_SECRET`) lalu deploy ulang, lihat §5 |
 | Native App (.apk via Appium) | Belum (modul Node.js) |
 
 ## Arsitektur singkat

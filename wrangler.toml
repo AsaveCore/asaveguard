@@ -43,4 +43,13 @@ TRIAL_RUNS = "6"
 #   npx wrangler secret put AUTH_PASSWORD
 #   npx wrangler secret put SESSION_SECRET   (random 32+ chars)
 # Defaults when unset: admin / asaveguard (change before going public!)
+#
+# OAuth sign-in via Google & GitHub (optional — see DEPLOY-CLOUDFLARE.md §5):
+#   npx wrangler secret put GOOGLE_CLIENT_ID
+#   npx wrangler secret put GOOGLE_CLIENT_SECRET
+#   npx wrangler secret put GITHUB_CLIENT_ID
+#   npx wrangler secret put GITHUB_CLIENT_SECRET
+# Whitelist these redirect URIs in each provider console (use your domain):
+#   https://<your-worker-domain>/api/auth/google/callback
+#   https://<your-worker-domain>/api/auth/github/callback
 # ----------------------------------------------------------------

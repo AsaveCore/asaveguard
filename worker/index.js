@@ -18,7 +18,7 @@
 /*    POST /api/assistant        local knowledge-base assistant EN/ID   */
 /*    GET  /api/mobile/devices   Appium probe (not available here)      */
 /*    POST /api/mobile/app       native module placeholder              */
-/*    GET  /api/auth/google|github  → back to /login (OAuth off)        */
+/*    GET  /api/auth/google|github  → OAuth sign-in (wrangler secrets)   */
 /*                                                                      */
 /*  Sessions are stateless HMAC tokens (no KV required); trial counters */
 /*  use Workers KV when the optional KV binding is configured, and fall */
@@ -31,6 +31,8 @@
 const SESSION_COOKIE = 'asvg_session';
 const DEVICE_COOKIE = 'asvg_dev';
 const SESSION_TTL = 7 * 24 * 3600; // seconds
+const OAUTH_STATE_COOKIE = 'asvg_oauth';
+const OAUTH_STATE_TTL_S = 600; // CSRF state cookie — 10 minutes
 
 const VIP_EMAILS_DEFAULT = [
   'payshermann12@gmail.com',
@@ -65,6 +67,12 @@ function parseCookies(request) {
 
 const cookieHeader = (name, value, maxAge, httpOnly = true) =>
   `${name}=${encodeURIComponent(value)}; Path=/; Max-Age=${maxAge}; SameSite=Lax; Secure${httpOnly ? '; HttpOnly' : ''}`;
+
+function randomHex(nBytes) {
+  const b = new Uint8Array(nBytes);
+  crypto.getRandomValues(b);
+  return [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+}
 
 /* ---- base64url (RFC 4648 §5) for the stateless session token ---- */
 const b64url = (buf) =>
@@ -105,7 +113,30 @@ function config(env) {
        admin password — fine for evaluation, but set the secret in prod. */
     SESSION_SECRET: env.SESSION_SECRET || `asvg-${env.AUTH_PASSWORD || 'asaveguard'}-hmac`,
     TRIAL_RUNS: Math.max(0, parseInt(env.TRIAL_RUNS || '6', 10) || 6),
-    VIP: new Set([...VIP_EMAILS_DEFAULT, ...String(env.VIP_EMAILS || '').split(',').map((s) => s.trim()).filter(Boolean)])
+    VIP: new Set([...VIP_EMAILS_DEFAULT, ...String(env.VIP_EMAILS || '').split(',').map((s) => s.trim()).filter(Boolean)]),
+    /* OAuth 2.0 (Google & GitHub) — enable by setting these as Wrangler
+       secrets (npx wrangler secret put GOOGLE_CLIENT_ID …, see
+       DEPLOY-CLOUDFLARE.md §5). Redirect URIs to whitelist per provider:
+       https://<your-worker-domain>/api/auth/google|github/callback */
+    OAUTH: {
+      google: {
+        id: env.GOOGLE_CLIENT_ID || '',
+        secret: env.GOOGLE_CLIENT_SECRET || '',
+        authUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+        tokenUrl: 'https://oauth2.googleapis.com/token',
+        userUrl: 'https://openidconnect.googleapis.com/v1/userinfo',
+        scope: 'openid email profile'
+      },
+      github: {
+        id: env.GITHUB_CLIENT_ID || '',
+        secret: env.GITHUB_CLIENT_SECRET || '',
+        authUrl: 'https://github.com/login/oauth/authorize',
+        tokenUrl: 'https://github.com/login/oauth/access_token',
+        userUrl: 'https://api.github.com/user',
+        emailsUrl: 'https://api.github.com/user/emails',
+        scope: 'read:user user:email'
+      }
+    }
   };
 }
 
@@ -123,6 +154,38 @@ function store(env) {
   }
   const mem = (globalThis.__ASVG_KV__ ||= new Map());
   return { persistent: false, get: async (k) => mem.get(k) ?? null, put: async (k, v) => void mem.set(k, String(v)) };
+}
+
+/* -------------------------------------------------------------------- */
+/*  OAuth 2.0 accounts (Google & GitHub)                                 */
+/* -------------------------------------------------------------------- */
+
+const oauthEnabled = (cfg, k) => Boolean(cfg.OAUTH[k].id && cfg.OAUTH[k].secret);
+
+/* Registry in KV (persistent) or isolate memory: one stable username per
+   email, VIP emails auto-promoted — parity with the Node.js edition. */
+async function upsertOauthUser(st, cfg, { email, name }) {
+  const mail = String(email || '').toLowerCase();
+  const mapKey = `oauth:user:${mail}`;
+  let username = await st.get(mapKey);
+  if (!username) {
+    const base =
+      String(name || mail.split('@')[0])
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 24) || 'user';
+    username = base;
+    for (let n = 2; n <= 51; n++) {
+      const owner = await st.get(`oauth:username:${username}`);
+      if (!owner || owner === mail) break;
+      username = `${base}-${n}`;
+    }
+    await st.put(`oauth:username:${username}`, mail);
+    await st.put(mapKey, username);
+  }
+  const plan = cfg.VIP.has(mail) ? 'vip' : 'trial';
+  return { username, email: mail, plan };
 }
 
 /* -------------------------------------------------------------------- */
@@ -198,7 +261,10 @@ async function trialInfo(request, env, cfg, st) {
       runsUsed: used,
       trialLimit: cfg.TRIAL_RUNS,
       remaining,
-      providers: { google: false, github: false },
+      providers: {
+        google: oauthEnabled(cfg, 'google'),
+        github: oauthEnabled(cfg, 'github')
+      },
       engine: 'workers-phase1'
     },
     headers,
@@ -524,9 +590,85 @@ async function handleApi(request, env, cfg, st, path) {
     return json({ ok: true });
   }
 
-  /* ---- OAuth: not configured in the Workers edition ---- */
-  if (path === '/api/auth/google' || path === '/api/auth/github') {
-    return Response.redirect(`${url.origin}/login?oauth_error=1`, 302);
+  /* ---- OAuth 2.0 — Google & GitHub (client values via `wrangler secret put`) ---- */
+  const oauthMatch = method === 'GET' && path.match(/^\/api\/auth\/(google|github)(\/callback)?$/);
+  if (oauthMatch) {
+    const k = oauthMatch[1];
+    const prov = cfg.OAUTH[k];
+    const redirect = (dest, cookies) =>
+      new Response(null, {
+        status: 302,
+        headers: [['Location', dest], ...cookies.map((c) => ['Set-Cookie', c])]
+      });
+    if (!oauthEnabled(cfg, k)) {
+      /* client not configured yet → bounce back to /login with the hint */
+      return redirect(`${url.origin}/login?oauth_error=1`, []);
+    }
+    if (!oauthMatch[2]) {
+      /* step 1 — send the browser to the provider's authorize page */
+      const state = randomHex(16);
+      const q = new URLSearchParams({
+        client_id: prov.id,
+        redirect_uri: `${url.origin}/api/auth/${k}/callback`,
+        scope: prov.scope,
+        state,
+        response_type: 'code'
+      });
+      if (k === 'google') q.set('prompt', 'select_account');
+      return redirect(prov.authUrl + '?' + q.toString(), [
+        `${OAUTH_STATE_COOKIE}=${k}.${state}; Path=/; Max-Age=${OAUTH_STATE_TTL_S}; SameSite=Lax; Secure; HttpOnly`
+      ]);
+    }
+    /* step 2 — callback: CSRF check, token exchange, user info, session */
+    const clearState = `${OAUTH_STATE_COOKIE}=; Path=/; Max-Age=0; SameSite=Lax; Secure; HttpOnly`;
+    const cookies = parseCookies(request);
+    const code = url.searchParams.get('code') || '';
+    const state = url.searchParams.get('state') || '';
+    if (!code || cookies[OAUTH_STATE_COOKIE] !== `${k}.${state}`) {
+      return redirect(`${url.origin}/login?oauth_error=1`, [clearState]);
+    }
+    try {
+      const tokRes = await fetch(prov.tokenUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body: new URLSearchParams({
+          client_id: prov.id,
+          client_secret: prov.secret,
+          code,
+          grant_type: 'authorization_code',
+          redirect_uri: `${url.origin}/api/auth/${k}/callback`
+        })
+      });
+      const tok = await tokRes.json();
+      if (!tok.access_token) throw new Error(tok.error_description || tok.error || 'no access_token from provider');
+      const apiHeaders = { Authorization: `Bearer ${tok.access_token}`, Accept: 'application/json', 'User-Agent': 'AsaveGuard-QA-Tester' };
+      let email = null;
+      let name = null;
+      if (k === 'google') {
+        const ui = await (await fetch(prov.userUrl, { headers: apiHeaders })).json();
+        if (!ui.email) throw new Error('Google account has no email');
+        email = ui.email;
+        name = ui.name || null;
+      } else {
+        const ui = await (await fetch(prov.userUrl, { headers: apiHeaders })).json();
+        name = ui.name || ui.login || null;
+        if (ui.email) {
+          email = ui.email;
+        } else {
+          const em = await (await fetch(prov.emailsUrl, { headers: apiHeaders })).json();
+          const primary = Array.isArray(em) && (em.find((x) => x.primary && x.verified) || em[0]);
+          if (!primary || !primary.email) throw new Error('GitHub account has no verified email');
+          email = primary.email;
+        }
+      }
+      const user = await upsertOauthUser(st, cfg, { email, name });
+      const token = await createSessionToken(cfg, user.username, user.plan);
+      log('ok', `Signed in via ${k}: ${email} (${user.plan})`);
+      return redirect(`${url.origin}/app`, [cookieHeader(SESSION_COOKIE, token, SESSION_TTL), clearState]);
+    } catch (e) {
+      log('warn', `${k} oauth failed: ${e && e.message ? e.message : e}`);
+      return redirect(`${url.origin}/login?oauth_error=1`, [clearState]);
+    }
   }
 
   return errResp('Not found.', 404);

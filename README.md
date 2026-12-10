@@ -54,6 +54,8 @@ PUBLIC_ORIGIN=https://app.yourdomain.com
 
 The flow is a standard OAuth 2.0 authorization-code grant with a CSRF `state` cookie; on callback the account is upserted by email (username derived from the email, unique-ified), VIP emails are auto-promoted, and a session is issued exactly like a password login. Until the client IDs are configured, the login buttons show a setup hint instead of failing silently.
 
+**Cloudflare Workers edition** — the same flow is built into `worker/index.js`: set the four client values as Wrangler secrets (`npx wrangler secret put GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`), whitelist the `https://<your-worker-domain>/api/auth/google|github/callback` redirect URIs in each provider console, then deploy again — see `DEPLOY-CLOUDFLARE.md` §5.
+
 ### Supabase quick start
 
 ```bash
